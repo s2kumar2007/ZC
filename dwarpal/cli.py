@@ -1,6 +1,7 @@
 """dwarpal command line.
 
   dwarpal serve                         run the broker (configuration from environment variables)
+  dwarpal demo [--keep DIR]             offline demonstration of every mechanism (no sandbox needed)
   dwarpal verify LOG [--replay]         verify the audit log; exit 0 if intact, 1 otherwise
   dwarpal export LOG [--format ocsf]    SIEM export (OCSF API Activity or ECS), NDJSON or a JSON array
   dwarpal view LOG [--run ID]           human-readable view
@@ -114,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("serve", help="run the broker")
+    dm = sub.add_parser("demo", help="offline demonstration (no sandbox needed)")
+    dm.add_argument("--keep", help="keep the demo's catalogue, policy and audit log in this directory")
 
     v = sub.add_parser("verify", help="verify an audit log")
     v.add_argument("log")
@@ -152,6 +155,10 @@ def main(argv: list[str] | None = None) -> int:
 
         asyncio.run(serve())
         return 0
+    if a.cmd == "demo":
+        from .demo import run
+
+        return run(a.keep)
     if a.cmd == "verify":
         return _verify(a)
     if a.cmd == "export":

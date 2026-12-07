@@ -243,6 +243,7 @@ class Broker:
             a.ids.append("policy.default_agent")
         a.inp["trust_run"] = round(st.trust, 4)
         a.inp["trust_agent"] = round(self.agent_trust.get(agent, 1.0), 4)
+        locked = st.lockdown  # as it stood before this call
 
         # 1. least privilege: the tool, then the resource
         if self.catalog.tool(tool) is None:
@@ -275,7 +276,7 @@ class Broker:
             self._data_flow(effective, st, content_args, dest_args, external, a)
             if st.egress_calls >= pol["defaults"]["max_egress_per_run"]:
                 a.floor("volume.egress", "STEP_UP", f"this run already sent data out {st.egress_calls} times")
-        if st.lockdown and call.action in ("write", "egress"):
+        if locked and call.action in ("write", "egress"):
             a.floor("lockdown.tripwire", "STEP_UP", "a tripwire fired earlier in this run: every change needs a human")
 
         # 5. systems-of-record checks (the broker's own read calls), on the real values behind any handles

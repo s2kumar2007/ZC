@@ -47,7 +47,7 @@ class FakeUpstream:
 @pytest.fixture
 def catalog_dir(tmp_path):
     d = tmp_path / "catalog"
-    shutil.copytree(HERE / "fixtures" / "catalog", d)
+    shutil.copytree(REPO / "examples" / "catalog", d)
     return d
 
 
