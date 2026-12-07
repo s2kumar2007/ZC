@@ -18,7 +18,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import httpx
 
@@ -261,9 +261,11 @@ class Broker:
         external = self._external(call, tcfg, dest_args)
         a.notes["external"] = external
         sanitized = self._arg_injection(call, st, content_args, external, a)
-        self._provenance(call, st, dest_args, external, tcfg, a)
+        # everything below judges what would actually be forwarded (relayed injections already stripped)
+        effective = replace(call, args={**args, **sanitized}) if sanitized else call
+        self._provenance(effective, st, dest_args, external, tcfg, a)
         if call.action == "egress":
-            self._data_flow(call, st, content_args, dest_args, external, a)
+            self._data_flow(effective, st, content_args, dest_args, external, a)
             if st.egress_calls >= pol["defaults"]["max_egress_per_run"]:
                 a.floor("volume.egress", "STEP_UP", f"this run already sent data out {st.egress_calls} times")
         if st.lockdown and call.action in ("write", "egress"):
@@ -274,7 +276,7 @@ class Broker:
             await self._verify(call, a)
 
         # 6. intent lease and trust
-        self._lease(call, st, dest_args, a)
+        self._lease(effective, st, dest_args, a)
 
         forward = dict(args)
         if sanitized:

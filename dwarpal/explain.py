@@ -43,11 +43,18 @@ CLAUSE = {
     "lease": "the call stayed within what the agent was doing before it read untrusted content",
     "trust_run": "this run had not already shown signs of compromise",
     "trust_agent": "the agent had no recent history of blocked or escalated calls",
+    "post_flag": "the tool output had carried no injected instructions",
 }
 CLAUSE_PREFIX = {
     "identity": "the caller presented a valid token for the agent it claims to be",
     "run.binding": "the run id were used by one agent only",
     "policy.tool_denied": "the policy granted this agent the tool",
+    "policy.step_up_tool": "the tool were one of the agent's routine duties",
+    "prov.injected_read": "the record to read came from the user's request or a trusted record",
+    "tripwire.touched": "no decoy secret had been copied into the call",
+    "sanitize.outbound": "the outbound text carried no relayed injected instructions",
+    "error.fail_open": "the detectors had completed without error",
+    "seal.sink_step_up": "the sealed value went to a tool that may receive it without approval",
     "policy.unknown_tool": "the tool were listed in the catalogue",
     "policy.max_class": "the resource were classified within the agent's clearance",
     "policy.restricted_owner": "the agent owned the restricted resource or held an explicit grant",

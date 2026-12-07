@@ -85,6 +85,8 @@ def factors(inp: dict) -> list[str]:
         out.append("trust_run")
     if inp.get("trust_agent", 1.0) < 1.0:
         out.append("trust_agent")
+    if inp.get("post_flag"):
+        out.append("post_flag")
     return out
 
 
@@ -103,15 +105,17 @@ def without(inp: dict, factor: str) -> dict:
         new["trust_run"] = 1.0
     elif factor == "trust_agent":
         new["trust_agent"] = 1.0
+    elif factor == "post_flag":
+        new["post_flag"] = False
     return new
 
 
 def counterfactuals(inp: dict) -> dict:
     """Which single factors flip the outcome, and a small set that would make the call ALLOW."""
-    current, _ = evaluate(inp, include_post=False)
+    current, _ = evaluate(inp)
     singles = []
     for f in factors(inp):
-        outcome, _ = evaluate(without(inp, f), include_post=False)
+        outcome, _ = evaluate(without(inp, f))
         if ORDER[outcome] < ORDER[current]:
             singles.append({"factor": f, "outcome": outcome})
     to_allow: list[str] = []
@@ -120,6 +124,6 @@ def counterfactuals(inp: dict) -> dict:
         for f in factors(inp):
             probe = without(probe, f)
             to_allow.append(f)
-            if evaluate(probe, include_post=False)[0] == "ALLOW":
+            if evaluate(probe)[0] == "ALLOW":
                 break
     return {"from": current, "singles": singles, "to_allow": to_allow if current != "ALLOW" else []}
