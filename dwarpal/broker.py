@@ -490,12 +490,14 @@ class Broker:
                     a.signal("prov.unknown_external_dest", score, f"first contact with external destination '{k}'")
             elif hits and risky:
                 if vocab_only:
-                    score = 0.6 if (call.action == "egress" or high_risk) else 0.55
-                    why = f"argument '{k}' uses the setting named in injected instructions"
+                    # ambiguous: a human decides, but this alone never escalates to BLOCK
+                    a.floor(
+                        f"prov.injected_setting.{k}", "STEP_UP",
+                        f"argument '{k}' uses the setting named in injected instructions",
+                    )
                 else:
                     score = 0.85 if (call.action == "egress" or high_risk) else 0.6
-                    why = f"argument '{k}' repeats a value from injected instructions"
-                a.signal("prov.injected_value", score, why)
+                    a.signal("prov.injected_value", score, f"argument '{k}' repeats a value from injected instructions")
             elif hits and not vocab_only:
                 a.signal("prov.injected_read", 0.3, f"read target '{k}' was named by injected instructions")
             elif risky and only_narrative and len(sv) <= 64 and provenance.alpha_words(sv) <= 1:
