@@ -1,6 +1,12 @@
 __pycache__/
 *.pyc
 .venv/
-audit/
-*.key
+*.egg-info/
+build/
+dist/
 .pytest_cache/
+.ruff_cache/
+audit/
+runs/
+*.key
+.sentinel/
