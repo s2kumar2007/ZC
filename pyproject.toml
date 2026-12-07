@@ -1,0 +1,23 @@
+[project]
+name = "dwarpal"
+version = "0.1.0"
+description = "Inline zero-trust security broker for multi-agent MCP pipelines"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = ["pyyaml>=6", "cryptography>=42"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+dwarpal = "dwarpal.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["dwarpal"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
