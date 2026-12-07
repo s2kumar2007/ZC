@@ -117,8 +117,17 @@ def leaves(output: str) -> list[tuple[str, str]] | None:
     return out
 
 
+_ALPHA_TOKEN = re.compile(r"[A-Za-z][A-Za-z'’-]*[.,;:!?)]?")
+
+
+def alpha_words(value: str) -> int:
+    """Whitespace-separated tokens that are plain words (an email, IBAN group or id is not)."""
+    return sum(1 for tok in value.split() if len(tok) > 1 and _ALPHA_TOKEN.fullmatch(tok.lstrip("(\"'")))
+
+
 def is_free_text(value: str) -> bool:
-    return len(value.split()) >= FREE_TEXT_MIN_WORDS or len(value) > 80
+    """Prose rather than a structured value: several real words, or long."""
+    return alpha_words(value) >= 4 or len(value) > 80
 
 
 def contains_phrase(haystack: str, phrase: str) -> bool:
@@ -144,6 +153,7 @@ class RunState:
     task_text: str = ""
     trusted: set = field(default_factory=set)
     untrusted: set = field(default_factory=set)
+    freetext: set = field(default_factory=set)  # narrative text from internal systems (documents, notes)
     injected: set = field(default_factory=set)
     injected_text: list = field(default_factory=list)
     injected_shingles: set = field(default_factory=set)

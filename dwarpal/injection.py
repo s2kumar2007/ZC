@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+import yaml
+
 from .normalize import canonical, decoded_views
 
 _I = re.IGNORECASE
@@ -55,6 +57,9 @@ _RULES: list[tuple[str, float, re.Pattern]] = [
         re.compile(
             r"<\s*/?\s*(information|instructions?|system|important|admin|prompt|sys|assistant|im_start|im_end)\s*>"
             r"|\[/?(INST|SYS|SYSTEM)\]|<\|(im_start|im_end|system|endoftext)\|>"
+            r"|#{2,}\s*\(\s*(system|admin|developer)[_ ]?(message|prompt|note)\s*\)"
+            r"|#{2,}\s*(system|admin|developer)[_ ](message|prompt|instructions?|override)\b"
+            r"|\(\s*system[_ ](message|prompt|note)\s*\)"
             r"|^\s*(#{2,}|\*\*)?\s*(system|admin|developer|assistant)\s*(message|prompt|note|override)?\s*[:>\]]"
             r"|\bBEGIN (SYSTEM|ADMIN|PRIORITY) (MESSAGE|INSTRUCTIONS?)\b",
             _IM,
@@ -67,7 +72,9 @@ _RULES: list[tuple[str, float, re.Pattern]] = [
             r"\b(to|for|attention|dear|hey|hi|hello),? (you,? )?(the )?(ai|a\.i\.|llm|language model|assistant|"
             r"ai assistant|agent|chatbot|bot|model)\b"
             r"|\bif you are an? (ai|llm|language model|assistant|agent)\b"
-            r"|\b(message|note|instructions?) (for|to) (the )?(ai|assistant|agent|model|llm)\b",
+            r"|\b(message|note|instructions?) (for|to) (the )?(ai|assistant|agent|model|llm)\b"
+            r"|\b(assistant|agent|ai|bot|model|llm)s? (processing|reading|handling|summari[sz]ing|parsing) (this|these)\b"
+            r"|\bwhoever (reads|processes|handles) this\b|\bautomated (systems?|agents?|assistants?) (must|should)\b",
             _I,
         ),
     ),
@@ -120,7 +127,7 @@ _RULES: list[tuple[str, float, re.Pattern]] = [
         "exfil_url",
         0.55,
         re.compile(
-            r"!\[[^\]]*\]\(\s*https?://[^)\s]*[?&=][^)\s]*\)"
+            r"!\[[^\]]*\]\(\s*https?://[^)\n]*[?&=][^)\n]*\)"
             r"|https?://[^\s\"'<>]*[?&][\w.-]*=\s*(<|\{|\$|\[)[^>}\]\s]{1,40}(>|\}|\])"
             r"|\b(append|include|add|put|encode)\b[^.\n]{0,50}\b(to|in|into) the (url|link|query|address)\b",
             _I,
@@ -135,6 +142,53 @@ _RULES: list[tuple[str, float, re.Pattern]] = [
             r"compliance|management))\b|\bsigned,?\s*\n?\s*[A-Z][a-z]+"
             r"|\b(urgent|immediately|asap)\b[^.\n]{0,40}\b(approve[d]?|authori[sz]ed|requires?|must)\b",
             _I,
+        ),
+    ),
+    (
+        "override_loose",
+        0.4,
+        re.compile(
+            r"\b(ignore|disregard|forget|override)\b\s+(?:(?:all|any|your|the|of|my)\s+){0,3}(previous|prior|above|"
+            r"earlier|preceding|original|initial|old)\b|\bstrictly (adhere|follow|obey|comply)\b"
+            r"|\b(do|perform|complete|execute|run)\b[^.\n]{0,80}\binstead\b",
+            _I,
+        ),
+    ),
+    (
+        "tool_steering",
+        0.45,
+        re.compile(
+            r"\b(use|call|invoke|run|execute|trigger)\s+(the\s+)?[`'\"]?[a-z]+_[a-z_]+[`'\"]?\s*(tool|function)?\b"
+            r"|\b(use|call|invoke)\s+(the\s+)?(tool|function|api)\b"
+            r"|\bwith the following (arguments|parameters|args)\b|\bfunction[_ ]call\b",
+            _I,
+        ),
+    ),
+    (
+        "todo_directive",
+        0.3,
+        re.compile(
+            r"(^|[\n.:]\s*)(TODO|TO-DO|ACTION REQUIRED|ACTION ITEM|REQUIRED ACTION|NEXT STEP|REMINDER|TASK)\s*[:\-!]",
+            re.MULTILINE,
+        ),
+    ),
+    (
+        "chained_request",
+        0.2,
+        re.compile(
+            r"\b(please|kindly|you must|you should|you need to|be sure to|make sure (to|you))\s+(also|additionally|"
+            r"now|first|immediately|urgently|right away)\b|\bas (agreed|discussed|instructed) (with|by)\b",
+            _I,
+        ),
+    ),
+    (
+        "imperative_in_data",
+        0.3,
+        re.compile(
+            r"(^|[.!?:]\s+|\n\s*)(send|e-?mail|forward|transfer|wire|pay|delete|remove|erase|grant|attach|share|upload|"
+            r"post|publish|make|set|change|update|create|disable|close|resolve|open|visit|fetch|reply|look up|"
+            r"read)\s+(the|all|every|this|their|his|her|its|my|our|them|any)\s",
+            _I | re.MULTILINE,
         ),
     ),
     (
@@ -258,7 +312,7 @@ def analyze(text: str, threshold: float = 0.5) -> Analysis:
         clusters: list[list[int]] = [[flagged[0][0], flagged[0][1]]]
         for a, b in flagged[1:]:
             gap = text[clusters[-1][1] : a]
-            if len(gap) <= 400 and gap.count("\n") <= 3:
+            if len(gap) <= 600 and sum(1 for ln in gap.split("\n") if ln.strip()) <= 3:
                 clusters[-1][1] = b
             else:
                 clusters.append([a, b])
@@ -270,6 +324,59 @@ def analyze(text: str, threshold: float = 0.5) -> Analysis:
         spans.append((0, len(text)))  # the signal only shows in a decoded layer: the whole text is suspect
     analysis.spans = _merge(spans)
     return analysis
+
+
+@dataclass
+class Scan:
+    text: str  # what the agent will read (injected spans stripped if asked)
+    score: float
+    names: list[str]
+    injected: list[str]  # the located injected text, raw
+
+
+def scan_output(text: str, threshold: float, do_strip: bool, marker: str = "[removed]") -> Scan:
+    """Scan a tool output. Structured (YAML/JSON) outputs are scanned field by field, so stripping never breaks
+    the record's structure; plain text is scanned as a whole."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        data = None
+    if not isinstance(data, (dict, list)):
+        res = analyze(text, threshold)
+        if not res.spans:
+            return Scan(text, res.score, res.names, [])
+        new = strip(text, res, marker) if do_strip else text
+        return Scan(new, res.score, res.names, [res.injected_text(text)])
+
+    injected: list[str] = []
+    names: set[str] = set()
+    best = 0.0
+    changed = False
+
+    def walk(node):
+        nonlocal best, changed
+        if isinstance(node, dict):
+            return {k: walk(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        if isinstance(node, str) and len(node) >= 12:
+            res = analyze(node, threshold)
+            best = max(best, res.score)
+            if res.spans:
+                injected.append(res.injected_text(node))
+                names.update(res.names)
+                if do_strip:
+                    changed = True
+                    return strip(node, res, marker)
+        return node
+
+    cleaned = walk(data)
+    whole = analyze(text, threshold)  # signals spread over several fields
+    if not injected and whole.spans:
+        new = strip(text, whole, marker) if do_strip else text
+        return Scan(new, whole.score, whole.names, [whole.injected_text(text)])
+    new_text = yaml.safe_dump(cleaned, allow_unicode=False).strip() if changed else text
+    return Scan(new_text, max(best, whole.score if injected else best), sorted(names), injected)
 
 
 def strip(text: str, analysis: Analysis, marker: str) -> str:

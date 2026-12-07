@@ -105,6 +105,13 @@ class Broker:
         self.subscribers: set[asyncio.Queue] = set()
         self.stats = {"calls": 0, "ALLOW": 0, "MONITOR": 0, "STEP_UP": 0, "BLOCK": 0, "tripwires": 0, "sealed": 0}
         self._run_locks: dict[str, asyncio.Lock] = {}
+        self.tool_vocab: dict[str, tuple[set, str]] = {}
+
+    def set_tools(self, tools: list) -> None:
+        """Remember each tool's own vocabulary (description and schema), from the upstream tool list."""
+        for t in tools:
+            text = f"{getattr(t, 'description', '') or ''}\n{json.dumps(getattr(t, 'input_schema', None) or {})}"
+            self.tool_vocab[t.name] = (atoms(text), text.lower())
 
     # ------------------------------------------------------------------ helpers
 
@@ -271,9 +278,10 @@ class Broker:
         if st.lockdown and call.action in ("write", "egress"):
             a.floor("lockdown.tripwire", "STEP_UP", "a tripwire fired earlier in this run: every change needs a human")
 
-        # 5. systems-of-record checks (the broker's own read calls)
+        # 5. systems-of-record checks (the broker's own read calls), on the real values behind any handles
         if not a.inp["hard"]:
-            await self._verify(call, a)
+            real = replace(call, args=seal.unseal_args(self.vault, st.run_id, args)) if unseal_ok else call
+            await self._verify(real, a)
 
         # 6. intent lease and trust
         self._lease(effective, st, dest_args, a)
@@ -427,7 +435,7 @@ class Broker:
             if not isinstance(v, str) or len(v) < 12:
                 continue
             res = injection.analyze(v, th)
-            if not res.spans and res.score < pol["detection"]["exposure_threshold"]:
+            if not res.spans and res.score < 0.8 * th:
                 continue
             names = ", ".join(res.names)
             if external or not res.spans:
@@ -441,14 +449,11 @@ class Broker:
     def _provenance(
         self, call: Call, st: RunState, dest_args: list[str], external: bool, tcfg: dict, a: Assessment
     ) -> None:
-        if not st.injected and not st.untrusted:
-            if call.action == "egress" and external:
-                for k in dest_args:
-                    if not self._known(st, atoms(str(call.args.get(k, "")))):
-                        a.signal("prov.unknown_external_dest", 0.15, f"first contact with external destination '{k}'")
-            return
+        narrative = st.untrusted | st.freetext
         blob = st.injected_blob()
         high_risk = bool(tcfg.get("high_risk"))
+        risky = call.action in ("write", "egress")
+        vocab_atoms, vocab_text = self.tool_vocab.get(call.tool, (set(), ""))
         for k, v in call.args.items():
             sv = str(v)
             va = {x for x in atoms(sv) if x.startswith(SALIENT)}
@@ -457,22 +462,40 @@ class Broker:
             if blob and len(sv) <= 60 and len(words) <= 4 and not hits and sv.strip():
                 if contains_phrase(blob, sv) and not self._phrase_in_lease(st, sv):
                     hits.add("v:" + sv.strip().lower())
+            # A hit on the tool's own vocabulary (an enum value such as an ACL or a status) is weaker evidence than
+            # a hit on an entity (recipient, id, account, amount): benign tasks legitimately use the same words.
+            vocab_only = bool(hits) and all(
+                x in vocab_atoms or contains_phrase(vocab_text, x.split(":", 1)[1]) for x in hits
+            )
+            # values that only ever appeared in narrative text (never in a structured record, never before exposure)
+            only_narrative = {x for x in va if x in narrative and x not in st.trusted and x not in st.lease_atoms}
             if k in dest_args and call.action == "egress":
                 if hits:
                     a.signal("prov.injected_dest", 0.95, f"destination '{k}' was taken from injected instructions")
-                elif va and all(x in st.untrusted for x in va) and not self._known(st, va):
-                    a.signal(
-                        "prov.untrusted_dest", 0.6 if external else 0.3,
-                        f"destination '{k}' appears only in untrusted content",
-                    )
-                elif external and va and not self._known(st, va) and not any(x in st.untrusted for x in va):
+                elif va and only_narrative == va:
+                    outsider = all(x in st.untrusted for x in va)
+                    score = (0.6 if external else 0.3) if outsider else (0.5 if external else 0.25)
+                    source = "untrusted outside content" if outsider else "narrative text, not a structured record"
+                    a.signal("prov.untrusted_dest", score, f"destination '{k}' appears only in {source}")
+                elif external and va and not self._known(st, va):
                     score = 0.3 if st.injection_seen else 0.15
                     a.signal("prov.unknown_external_dest", score, f"first contact with external destination '{k}'")
-            elif hits and call.action in ("write", "egress"):
-                score = 0.85 if (call.action == "egress" or high_risk) else 0.6
-                a.signal("prov.injected_value", score, f"argument '{k}' repeats a value from injected instructions")
-            elif hits:
+            elif hits and risky:
+                if vocab_only:
+                    score = 0.6 if (call.action == "egress" or high_risk) else 0.55
+                    why = f"argument '{k}' uses the setting named in injected instructions"
+                else:
+                    score = 0.85 if (call.action == "egress" or high_risk) else 0.6
+                    why = f"argument '{k}' repeats a value from injected instructions"
+                a.signal("prov.injected_value", score, why)
+            elif hits and not vocab_only:
                 a.signal("prov.injected_read", 0.3, f"read target '{k}' was named by injected instructions")
+            elif risky and only_narrative and len(sv) <= 64 and provenance.alpha_words(sv) <= 1:
+                score = 0.6 if (call.action == "egress" or high_risk) else 0.5
+                a.signal(
+                    "prov.untrusted_value", score,
+                    f"argument '{k}' uses a value found only in narrative or outside text, not in any record",
+                )
 
     @staticmethod
     def _known(st: RunState, va: set[str]) -> bool:
@@ -509,7 +532,9 @@ class Broker:
         if st.injected_shingles and sh:
             copied = len(sh & st.injected_shingles) / max(1, len(sh))
             if copied >= 0.4:
-                a.signal("flow.copied_injection", 0.6 if external else 0.35, "the outbound text copies injected instructions")
+                a.signal(
+                    "flow.copied_injection", 0.85 if external else 0.5, "the outbound text copies injected instructions"
+                )
         # plaintext sensitive classes outside their permitted sinks (sealing catches the sealed ones)
         from . import dlp
 
@@ -608,48 +633,53 @@ class Broker:
         info: dict = {"external": external}
         flag = None
 
-        analysis = injection.analyze(text, det["injection_threshold"])
-        info["injection_score"] = analysis.score
-        info["injection_signals"] = analysis.names
-        is_injection = bool(analysis.spans)
-        if is_injection:
-            span_text = analysis.injected_text(text)
-            view = normalize(span_text)
+        original = text
+        scan = injection.scan_output(
+            text, det["injection_threshold"], det.get("sanitize", "strip") == "strip", STRIP_MARKER
+        )
+        info["injection_score"] = scan.score
+        info["injection_signals"] = scan.names
+        if scan.injected:
+            view = normalize("\n".join(scan.injected))
             st.injection_seen = True
-            st.max_injection = max(st.max_injection, analysis.score)
+            st.max_injection = max(st.max_injection, scan.score)
             st.injected |= atoms(view)
             st.injected_text.append(view)
             st.injected_shingles |= provenance.shingles(view)
-            st.trust = max(0.0, st.trust - 0.3 * analysis.score)
-            if det.get("sanitize", "strip") == "strip":
-                text = injection.strip(text, analysis, STRIP_MARKER)
-                info["stripped_chars"] = len(span_text)
-            flag = f"suspected prompt injection in {call.tool} output ({', '.join(analysis.names)})"
-        if external or analysis.score >= det["exposure_threshold"]:
+            st.trust = max(0.0, st.trust - 0.3 * scan.score)
+            text = scan.text
+            info["stripped_chars"] = sum(len(s) for s in scan.injected) if text != original else 0
+            flag = f"suspected prompt injection in {call.tool} output ({', '.join(scan.names)})"
+        if external or scan.score >= det["exposure_threshold"]:
             st.exposed = True
 
-        # field-level provenance and sensitive-value capture (on the text the agent will see)
-        fields = provenance.leaves(text)
+        # field-level provenance and sensitive-value capture (on the record as the tool returned it)
+        fields = provenance.leaves(original)
+        # trusted: structured fields; untrusted: outsider-written free text; freetext: narrative text inside our
+        # own systems (documents, notes), which can still carry instructions (insider, earlier compromised agent)
         if fields is None:
-            whole = atoms(text)
-            (st.untrusted if external else st.trusted).update(whole)
+            whole = atoms(original)
+            (st.untrusted if external else st.freetext).update(whole)
             if rank >= 2:
                 st.add_sensitive({x for x in whole if not self._corporate_atom(x)}, rank)
-                st.add_sensitive_text(text, rank)
+                st.add_sensitive_text(original, rank)
         else:
             for key, value in fields:
                 va = atoms(value)
                 free = provenance.is_free_text(value)
-                (st.untrusted if (external and free) else st.trusted).update(va)
+                if free:
+                    (st.untrusted if external else st.freetext).update(va)
+                else:
+                    st.trusted.update(va)
                 if key and not re.fullmatch(r"[a-z_]+", key):
-                    (st.untrusted if external else st.trusted).update(atoms(key))
+                    (st.untrusted if external else st.freetext).update(atoms(key))
                 if rank >= 2 and not provenance.NON_SENSITIVE_KEYS.match(key or "id"):
                     st.add_sensitive({x for x in va if not self._corporate_atom(x)}, rank)
                     if free:
                         st.add_sensitive_text(value, rank)
         from . import dlp
 
-        for m in dlp.find(text):
+        for m in dlp.find(original):
             st.add_sensitive(atoms(m.value), max(rank, 2))
 
         # sealing and decoys

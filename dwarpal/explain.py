@@ -63,6 +63,7 @@ CLAUSE_PREFIX = {
     "prov.injected_dest": "the destination came from the user's request or a trusted record, not injected text",
     "prov.injected_value": "the argument values came from the user's request or trusted records, not injected text",
     "prov.untrusted_dest": "the destination appeared in a trusted internal record",
+    "prov.untrusted_value": "the value came from a structured record or the user's request",
     "prov.unknown_external_dest": "the destination were internal or already known from trusted data",
     "flow.sensitive": "no confidential or restricted values were copied into the outbound data",
     "flow.copied_injection": "the outbound text were not copied from injected instructions",

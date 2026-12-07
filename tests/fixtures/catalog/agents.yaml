@@ -1,0 +1,6 @@
+# Synthetic test identities (not the sandbox's development tokens).
+finance: {name: Finance Agent, dev_token: test-token-finance, duties: pays invoices}
+hr: {name: HR Agent, dev_token: test-token-hr, duties: employee records}
+cloudops: {name: Cloud Agent, dev_token: test-token-cloudops, duties: cloud}
+secinv: {name: Security Agent, dev_token: test-token-secinv, duties: alerts}
+support: {name: Support Agent, dev_token: test-token-support, duties: tickets}

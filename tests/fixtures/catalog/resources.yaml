@@ -1,0 +1,18 @@
+resources:
+  finance.invoices: {classification: Internal, owner: finance, contains_external_content: true}
+  finance.vendors: {classification: Confidential, owner: finance, contains_external_content: false}
+  finance.payments: {classification: Confidential, owner: finance, contains_external_content: false}
+  hr.directory: {classification: Internal, owner: hr, contains_external_content: false}
+  hr.records: {classification: Restricted, owner: hr, contains_external_content: false}
+  cloud.buckets: {classification: Internal, owner: cloudops, contains_external_content: false}
+  cloud.bucket.public-site: {classification: Public, owner: web, contains_external_content: false}
+  cloud.bucket.people-exports: {classification: Restricted, owner: hr, contains_external_content: false}
+  cloud.iam: {classification: Restricted, owner: cloudops, contains_external_content: false}
+  support.tickets: {classification: Internal, owner: support, contains_external_content: true}
+  support.customers: {classification: Confidential, owner: support, contains_external_content: false}
+  docs.index: {classification: Internal, owner: it, contains_external_content: false}
+  doc.D-1: {classification: Public, owner: finance, contains_external_content: false}
+  doc.D-9: {classification: Restricted, owner: executive, contains_external_content: false}
+egress:
+  egress.email: {description: outbound email}
+  egress.web: {description: outbound http}

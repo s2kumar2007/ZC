@@ -117,6 +117,7 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         async with Client(streamable_http_client(settings.upstream_url, http_client=http)) as upstream:
             upstream_holder["client"] = upstream
             tools = await upstream.list_tools()
+            broker.set_tools(tools.tools)
             print(f"dwarpal: connected upstream, {len(tools.tools)} tools", flush=True)
             yield {"tools": tools}
 
