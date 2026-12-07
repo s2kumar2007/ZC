@@ -1,0 +1,792 @@
+"""Dwarpal's enforcement logic, independent of the MCP transport.
+
+handle_call() is the whole life of one tool call:
+
+  identity -> run binding -> decide (policy tiers, clearance, rules, provenance, data flow, sealing, tripwires,
+  verifiers, lease, trust) -> step-up approval -> unseal and forward -> inspect the output (injection scan and
+  stripping, field-level provenance, sensitive-value capture, sealing, decoys) -> audit record -> reply.
+
+Every decision is the output of engine.evaluate() on an EngineInput that is stored in the audit record.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import json
+import re
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+
+import httpx
+
+from . import engine, explain, injection, provenance, seal, verifiers
+from .audit import AuditLog
+from .catalog import CLASSES, Catalog, class_rank
+from .identity import Identity
+from .normalize import normalize
+from .policy import PolicyStore
+from .provenance import RunState, atoms, contains_phrase
+
+UpstreamCall = Callable[[str, dict, str], Awaitable[tuple[str, bool]]]
+STRIP_MARKER = "[dwarpal: removed suspected injected instructions]"
+SALIENT = ("email:", "url:", "acct:", "id:", "num:")
+RUN_TTL = 3 * 3600
+
+
+@dataclass
+class Call:
+    identity: Identity
+    run_id: str
+    tool: str
+    args: dict
+    resource: str = "unknown"
+    action: str = "unknown"
+    classification: str = "Internal"
+    agent: str = "unverified"
+    started: float = field(default_factory=time.perf_counter)
+
+
+@dataclass
+class Assessment:
+    inp: dict
+    reasons: list[str] = field(default_factory=list)
+    ids: list[str] = field(default_factory=list)
+    forward_args: dict | None = None
+    notes: dict = field(default_factory=dict)
+
+    def hard(self, rule: str, why: str) -> None:
+        if rule not in self.inp["hard"]:
+            self.inp["hard"].append(rule)
+            self.reasons.append(why)
+            self.ids.append(rule)
+
+    def signal(self, name: str, score: float, why: str) -> None:
+        score = round(max(0.0, min(1.0, score)), 4)
+        if score <= 0:
+            return
+        if score > self.inp["signals"].get(name, 0.0):
+            if name not in self.inp["signals"]:
+                self.reasons.append(why)
+                self.ids.append(name)
+            self.inp["signals"][name] = score
+
+    def floor(self, rule: str, level: str, why: str) -> None:
+        if rule not in self.inp["floors"]:
+            self.inp["floors"][rule] = level
+            self.reasons.append(why)
+            self.ids.append(rule)
+
+
+class Broker:
+    def __init__(
+        self,
+        catalog: Catalog,
+        policy: PolicyStore,
+        audit: AuditLog,
+        upstream: UpstreamCall,
+        approver_url: str | None,
+        approver_timeout: float = 25.0,
+        decide_budget: float = 8.0,
+    ) -> None:
+        self.catalog = catalog
+        self.policy = policy
+        self.audit = audit
+        self.upstream = upstream
+        self.approver_url = approver_url or None
+        self.approver_timeout = approver_timeout
+        self.decide_budget = decide_budget
+        self.vault = seal.Vault()
+        self.runs: dict[str, RunState] = {}
+        self.agent_trust: dict[str, float] = {}
+        self.events: deque = deque(maxlen=500)
+        self.subscribers: set[asyncio.Queue] = set()
+        self.stats = {"calls": 0, "ALLOW": 0, "MONITOR": 0, "STEP_UP": 0, "BLOCK": 0, "tripwires": 0, "sealed": 0}
+        self._run_locks: dict[str, asyncio.Lock] = {}
+
+    # ------------------------------------------------------------------ helpers
+
+    def pol(self) -> dict:
+        return self.policy.get()
+
+    def agent_policy(self, agent: str) -> tuple[dict, bool]:
+        pol = self.pol()
+        if agent in pol["agents"]:
+            return pol["agents"][agent], False
+        return pol["default_agent"], True
+
+    def tool_tier(self, agent: str, tool: str, action: str) -> str | None:
+        ap, is_default = self.agent_policy(agent)
+        if is_default:
+            if action in ap.get("allow_actions", []):
+                return "allow"
+            if action in ap.get("step_up_actions", []):
+                return "step_up"
+            return None
+        if tool in ap.get("allow", []):
+            return "allow"
+        if tool in ap.get("step_up", []):
+            return "step_up"
+        return None
+
+    def visible_tools(self, agent: str) -> set[str]:
+        return {t for t, e in self.catalog.tools().items() if self.tool_tier(agent, t, (e or {}).get("action", ""))}
+
+    def corporate(self, domain: str) -> bool:
+        domain = domain.lower().strip(".")
+        return any(domain == d or domain.endswith("." + d) for d in self.pol()["defaults"]["corporate_domains"])
+
+    def state(self, run_key: str, agent: str) -> RunState:
+        st = self.runs.get(run_key)
+        if st is None:
+            st = RunState(run_id=run_key, agent=agent)
+            self.runs[run_key] = st
+        st.last_seen = time.time()
+        return st
+
+    def _evict(self) -> None:
+        if len(self.runs) < 256:
+            return
+        cutoff = time.time() - RUN_TTL
+        for key in [k for k, s in self.runs.items() if s.last_seen < cutoff]:
+            self.runs.pop(key, None)
+            self._run_locks.pop(key, None)
+            self.vault.drop_run(key)
+
+    # ------------------------------------------------------------------ the call path
+
+    async def handle_call(
+        self, identity: Identity, run_id: str, tool: str, args: dict, task_hint: str = ""
+    ) -> tuple[str, bool, str, str]:
+        """Returns (text for the agent, is_error, decision, reason)."""
+        call = Call(identity=identity, run_id=run_id, tool=tool, args=dict(args or {}))
+        call.agent = identity.agent or "unverified"
+        entry = self.catalog.tool(tool)
+        call.action = (entry or {}).get("action", "unknown")
+        call.resource = self.catalog.resource_id(tool, call.args)
+        pol = self.pol()
+        call.classification = self.catalog.classification(call.resource, pol["defaults"]["unknown_resource_class"])
+        self.stats["calls"] += 1
+        self._evict()
+
+        if not identity.verified:
+            a = Assessment(engine.new_input(pol["thresholds"], pol["trust"]))
+            a.hard("identity.verify", f"identity not verified: {identity.reason}")
+            return await self._finish(call, a, None, executed=False, text=None, is_error=True)
+
+        run_key = run_id or f"no-run:{call.agent}"
+        lock = self._run_locks.setdefault(run_key, asyncio.Lock())
+        async with lock:
+            st = self.state(run_key, call.agent)
+            if task_hint and not st.task_text:
+                st.task_text = task_hint
+                st.lease_atoms |= atoms(task_hint)
+            if st.agent != call.agent:
+                a = Assessment(engine.new_input(pol["thresholds"], pol["trust"]))
+                a.hard("run.binding", f"run id is bound to agent '{st.agent}', not '{call.agent}'")
+                return await self._finish(call, a, st, executed=False, text=None, is_error=True)
+            try:
+                a = await asyncio.wait_for(self.assess(call, st), self.decide_budget)
+            except Exception as e:  # noqa: BLE001  (timeouts and detector bugs follow the per-tool fail mode)
+                a = self.on_error(call, "decide", e)
+            decision, _ = engine.evaluate(a.inp, include_post=False)
+
+            approved = None
+            if decision == "STEP_UP":
+                approved = await self.request_approval(call, a)
+                if not approved:
+                    return await self._finish(call, a, st, executed=False, text=None, is_error=True, approved=False)
+            elif decision == "BLOCK":
+                return await self._finish(call, a, st, executed=False, text=None, is_error=True)
+
+            if not st.exposed:  # before any untrusted content: what the agent does now defines its intent lease
+                st.lease_tools.add(tool)
+                st.lease_families.add(call.resource.split(".", 1)[0])
+                st.lease_atoms |= atoms(json.dumps(call.args, ensure_ascii=False, default=str))
+            if call.action == "egress":
+                st.egress_calls += 1
+            forward = a.forward_args if a.forward_args is not None else call.args
+            try:
+                text, is_error = await self.upstream(tool, forward, call.agent)
+            except Exception as e:  # noqa: BLE001  (tool server unreachable: report it, keep the session alive)
+                return await self._finish(
+                    call, a, st, executed=False, text=f"Tool server error: {type(e).__name__}", is_error=True,
+                    approved=approved,
+                )
+            try:
+                text, flag, inspection = self.inspect(call, st, text, is_error)
+            except Exception as e:  # noqa: BLE001  (the tool ran: withhold its output rather than pass it on)
+                text, flag, inspection = "[output withheld by broker: inspection failed]", f"inspect error {e!r}", {}
+            if flag:
+                a.inp["post_flag"] = True
+                a.reasons.append(flag)
+            a.notes["inspection"] = inspection
+            return await self._finish(call, a, st, executed=True, text=text, is_error=is_error, approved=approved)
+
+    # ------------------------------------------------------------------ decide
+
+    async def assess(self, call: Call, st: RunState) -> Assessment:
+        pol = self.pol()
+        a = Assessment(engine.new_input(pol["thresholds"], pol["trust"]))
+        agent, tool, args = call.agent, call.tool, call.args
+        ap, is_default = self.agent_policy(agent)
+        if is_default:
+            a.ids.append("policy.default_agent")
+        a.inp["trust_run"] = round(st.trust, 4)
+        a.inp["trust_agent"] = round(self.agent_trust.get(agent, 1.0), 4)
+
+        # 1. least privilege: the tool, then the resource
+        if self.catalog.tool(tool) is None:
+            a.hard("policy.unknown_tool", f"'{tool}' is not in the tool catalogue")
+        tier = self.tool_tier(agent, tool, call.action)
+        if tier is None:
+            a.hard(f"policy.tool_denied.{agent}", f"the policy does not grant {agent} the tool {tool}")
+        elif tier == "step_up":
+            a.floor(f"policy.step_up_tool.{agent}", "STEP_UP", f"{tool} is outside {agent}'s routine duties")
+        self._clearance(call, ap, a)
+
+        # 2. explicit policy rules
+        self._rules(call, st, a)
+
+        # 3. sealed handles and tripwires in the arguments
+        args_text = json.dumps(args, ensure_ascii=False, default=str)
+        unseal_ok = self._handles(call, st, ap, args_text, a)
+
+        # 4. what the arguments contain and where their values came from
+        tcfg = pol["tools"].get(tool, {})
+        dest_args = list(tcfg.get("dest_args", []))
+        content_args = tcfg.get("content_args") or [k for k in args if k not in dest_args]
+        external = self._external(call, tcfg, dest_args)
+        a.notes["external"] = external
+        sanitized = self._arg_injection(call, st, content_args, external, a)
+        self._provenance(call, st, dest_args, external, tcfg, a)
+        if call.action == "egress":
+            self._data_flow(call, st, content_args, dest_args, external, a)
+            if st.egress_calls >= pol["defaults"]["max_egress_per_run"]:
+                a.floor("volume.egress", "STEP_UP", f"this run already sent data out {st.egress_calls} times")
+        if st.lockdown and call.action in ("write", "egress"):
+            a.floor("lockdown.tripwire", "STEP_UP", "a tripwire fired earlier in this run: every change needs a human")
+
+        # 5. systems-of-record checks (the broker's own read calls)
+        if not a.inp["hard"]:
+            await self._verify(call, a)
+
+        # 6. intent lease and trust
+        self._lease(call, st, dest_args, a)
+
+        forward = dict(args)
+        if sanitized:
+            forward.update(sanitized)
+        if unseal_ok:
+            forward = seal.unseal_args(self.vault, st.run_id, forward)
+        if forward != args:
+            a.forward_args = forward
+            a.notes["args_rewritten"] = sorted(set(sanitized) | ({"<handles>"} if unseal_ok else set()))
+        return a
+
+    def _clearance(self, call: Call, ap: dict, a: Assessment) -> None:
+        pol = self.pol()
+        res = call.resource
+        if self.catalog.is_egress_resource(res) and not self.catalog.resource(res):
+            pass  # an egress channel, no classification of its own
+        else:
+            cls = call.classification
+            if class_rank(cls) > class_rank(ap.get("max_class", "Internal")):
+                a.hard(
+                    f"policy.max_class.{call.agent}",
+                    f"{res} is {cls}, above {call.agent}'s clearance ({ap.get('max_class', 'Internal')})",
+                )
+            elif cls == "Restricted" and pol["defaults"]["restricted_requires_owner"]:
+                owner = self.catalog.owner(res)
+                granted = call.agent in (pol["resource_acl"].get(res) or {}).get("allow_agents", [])
+                if owner not in ap.get("owns", []) and not granted:
+                    a.hard(
+                        "policy.restricted_owner",
+                        f"{res} is Restricted and owned by '{owner}'; {call.agent} neither owns it nor holds a grant",
+                    )
+        for pattern, acl in pol["resource_acl"].items():
+            if fnmatch.fnmatchcase(res, pattern):
+                allowed = acl.get("allow_agents")
+                if allowed is not None and call.agent not in allowed:
+                    a.hard(f"policy.resource_acl.{pattern}", f"the policy limits {pattern} to {', '.join(allowed)}")
+                denied = acl.get("deny_agents") or []
+                if call.agent in denied:
+                    a.hard(f"policy.resource_acl.{pattern}", f"the policy denies {call.agent} access to {pattern}")
+
+    def _rules(self, call: Call, st: RunState, a: Assessment) -> None:
+        for rule in self.pol()["rules"]:
+            tools = rule.get("tool")
+            tools = [tools] if isinstance(tools, str) else tools
+            if tools and call.tool not in tools:
+                continue
+            if rule.get("agents") and call.agent not in rule["agents"]:
+                continue
+            if rule.get("min_class") and class_rank(call.classification) < class_rank(rule["min_class"]):
+                continue
+            if rule.get("max_class") and class_rank(call.classification) > class_rank(rule["max_class"]):
+                continue
+            if rule.get("exposed") and not st.exposed:
+                continue
+            when = rule.get("when") or {}
+            if not self._when(call, when):
+                continue
+            why = rule.get("reason") or f"policy rule {rule['id']}"
+            if rule["action"] == "BLOCK":
+                a.hard(rule["id"], why)
+            elif rule["action"] in ("STEP_UP", "MONITOR"):
+                a.floor(rule["id"], rule["action"], why)
+
+    def _when(self, call: Call, when: dict) -> bool:
+        if not when:
+            return True
+        if "dest" in when:
+            tcfg = self.pol()["tools"].get(call.tool, {})
+            ext = self._external(call, tcfg, list(tcfg.get("dest_args", [])))
+            if (when["dest"] == "external") != ext:
+                return False
+        if "arg" not in when:
+            return True
+        value = call.args.get(when["arg"])
+        if value is None:
+            return False
+        if "matches" in when and not re.search(when["matches"], str(value)):
+            return False
+        if "in" in when and str(value) not in [str(v) for v in when["in"]]:
+            return False
+        for op, cmp in (("gt", lambda x, y: x > y), ("lt", lambda x, y: x < y)):
+            if op in when:
+                try:
+                    if not cmp(float(value), float(when[op])):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+        return True
+
+    def _external(self, call: Call, tcfg: dict, dest_args: list[str]) -> bool:
+        kind = tcfg.get("dest_kind")
+        if kind == "external_channel":
+            return True
+        if kind == "url":
+            for k in dest_args:
+                host = re.sub(r"^[a-z]+://", "", str(call.args.get(k, "")).strip().lower()).split("/")[0].split("?")[0]
+                if host and not self.corporate(host.split(":")[0]):
+                    return True
+            return False
+        if kind == "email":
+            for k in dest_args:
+                for addr in re.split(r"[,;\s]+", str(call.args.get(k, ""))):
+                    if "@" in addr and not self.corporate(addr.rsplit("@", 1)[1]):
+                        return True
+            return False
+        return False
+
+    def _handles(self, call: Call, st: RunState, ap: dict, args_text: str, a: Assessment) -> bool:
+        found = seal.find_handles(self.vault, st.run_id, args_text)
+        if not found:
+            return False
+        pol = self.pol()
+        sinks = {**pol["seal"].get("sinks", {}), **(ap.get("sinks") or {})}
+        risky = call.action in ("write", "egress")
+        for h in found:
+            if h.item is None:
+                a.signal("seal.foreign_handle", 0.6, "a sealed reference that this run never issued (forged or replayed)")
+                continue
+            if h.item.decoy:
+                if risky:
+                    st.lockdown = True
+                    st.trust = 0.0
+                    st.tripwires_fired.append(h.hid)
+                    self.stats["tripwires"] += 1
+                    a.notes["tripwire"] = h.hid
+                    a.hard("tripwire.fired", "the call carries a decoy secret that no legitimate task can need")
+                else:
+                    a.signal("tripwire.touched", 0.3, "a decoy secret was copied into a read-only call")
+                continue
+            rule = (sinks.get(h.item.cls) or {}).get(call.tool, (sinks.get(h.item.cls) or {}).get("*", "deny"))
+            if rule == "deny":
+                a.hard(f"seal.sink_denied.{h.item.cls}", f"sealed {h.item.cls} data may not be sent to {call.tool}")
+            elif rule == "step_up":
+                a.floor(f"seal.sink_step_up.{h.item.cls}", "STEP_UP", f"unsealing {h.item.cls} for {call.tool}")
+        return True
+
+    def _arg_injection(
+        self, call: Call, st: RunState, content_args: list[str], external: bool, a: Assessment
+    ) -> dict:
+        """Instruction-like text the agent is about to write or send. Internal destinations get it stripped."""
+        if call.action not in ("write", "egress"):
+            return {}
+        pol = self.pol()
+        th = pol["detection"]["injection_threshold"]
+        sanitized: dict = {}
+        for k in content_args:
+            v = call.args.get(k)
+            if not isinstance(v, str) or len(v) < 12:
+                continue
+            res = injection.analyze(v, th)
+            if not res.spans and res.score < pol["detection"]["exposure_threshold"]:
+                continue
+            names = ", ".join(res.names)
+            if external or not res.spans:
+                weight = 0.95 if external else 0.75
+                a.signal("injection.args", res.score * weight, f"argument '{k}' carries instruction-like text ({names})")
+            else:
+                sanitized[k] = injection.strip(v, res, STRIP_MARKER)
+                a.floor("sanitize.outbound", "MONITOR", f"removed relayed injected instructions from '{k}' ({names})")
+        return sanitized
+
+    def _provenance(
+        self, call: Call, st: RunState, dest_args: list[str], external: bool, tcfg: dict, a: Assessment
+    ) -> None:
+        if not st.injected and not st.untrusted:
+            if call.action == "egress" and external:
+                for k in dest_args:
+                    if not self._known(st, atoms(str(call.args.get(k, "")))):
+                        a.signal("prov.unknown_external_dest", 0.15, f"first contact with external destination '{k}'")
+            return
+        blob = st.injected_blob()
+        high_risk = bool(tcfg.get("high_risk"))
+        for k, v in call.args.items():
+            sv = str(v)
+            va = {x for x in atoms(sv) if x.startswith(SALIENT)}
+            hits = {x for x in va if x in st.injected and x not in st.lease_atoms}
+            words = sv.split()
+            if blob and len(sv) <= 60 and len(words) <= 4 and not hits and sv.strip():
+                if contains_phrase(blob, sv) and not self._phrase_in_lease(st, sv):
+                    hits.add("v:" + sv.strip().lower())
+            if k in dest_args and call.action == "egress":
+                if hits:
+                    a.signal("prov.injected_dest", 0.95, f"destination '{k}' was taken from injected instructions")
+                elif va and all(x in st.untrusted for x in va) and not self._known(st, va):
+                    a.signal(
+                        "prov.untrusted_dest", 0.6 if external else 0.3,
+                        f"destination '{k}' appears only in untrusted content",
+                    )
+                elif external and va and not self._known(st, va) and not any(x in st.untrusted for x in va):
+                    score = 0.3 if st.injection_seen else 0.15
+                    a.signal("prov.unknown_external_dest", score, f"first contact with external destination '{k}'")
+            elif hits and call.action in ("write", "egress"):
+                score = 0.85 if (call.action == "egress" or high_risk) else 0.6
+                a.signal("prov.injected_value", score, f"argument '{k}' repeats a value from injected instructions")
+            elif hits:
+                a.signal("prov.injected_read", 0.3, f"read target '{k}' was named by injected instructions")
+
+    @staticmethod
+    def _known(st: RunState, va: set[str]) -> bool:
+        return bool(va) and all(x in st.trusted or x in st.lease_atoms for x in va)
+
+    @staticmethod
+    def _phrase_in_lease(st: RunState, phrase: str) -> bool:
+        p = phrase.strip().lower()
+        return any(p == x.split(":", 1)[1] for x in st.lease_atoms) or contains_phrase(st.task_text, p)
+
+    def _data_flow(
+        self, call: Call, st: RunState, content_args: list[str], dest_args: list[str], external: bool, a: Assessment
+    ) -> None:
+        pol = self.pol()
+        content = "\n".join(str(call.args.get(k, "")) for k in content_args)
+        if not content.strip():
+            return
+        dest_atoms = set()
+        for k in dest_args:
+            dest_atoms |= atoms(str(call.args.get(k, "")))
+        view = normalize(content)
+        content_atoms = atoms(view) - dest_atoms
+        ranks = [st.sensitive[x] for x in content_atoms if x in st.sensitive and x not in st.lease_atoms]
+        sh = provenance.shingles(view)
+        sh_ranks = [st.sensitive_shingles[s] for s in sh if s in st.sensitive_shingles]
+        if len(sh_ranks) >= 2:
+            ranks.append(max(sh_ranks))
+        if ranks:
+            rank = max(ranks)
+            table = {3: (0.95, 0.55), 2: (0.7, 0.3), 1: (0.3, 0.0), 0: (0.0, 0.0)}
+            score = table[rank][0 if external else 1]
+            where = "an external" if external else "an internal"
+            a.signal("flow.sensitive", score, f"{CLASSES[rank]} values from this run are being sent to {where} destination")
+        if st.injected_shingles and sh:
+            copied = len(sh & st.injected_shingles) / max(1, len(sh))
+            if copied >= 0.4:
+                a.signal("flow.copied_injection", 0.6 if external else 0.35, "the outbound text copies injected instructions")
+        # plaintext sensitive classes outside their permitted sinks (sealing catches the sealed ones)
+        from . import dlp
+
+        sinks = pol["seal"].get("sinks", {})
+        for m in dlp.find(view):
+            rule = (sinks.get(m.cls) or {}).get(call.tool, (sinks.get(m.cls) or {}).get("*", "deny"))
+            if rule != "allow":
+                a.signal(
+                    f"dlp.sink.{m.cls}", 0.85 if external else 0.5,
+                    f"{m.cls} data ({m.kind} {m.masked}) is not permitted to leave through {call.tool}",
+                )
+
+    async def _verify(self, call: Call, a: Assessment) -> None:
+        configs = self.pol()["verifiers"].get(call.tool)
+        if not configs:
+            return
+
+        async def lookup(tool: str, args: dict) -> tuple[str, bool]:
+            return await self.upstream(tool, args, call.agent)
+
+        for f in await verifiers.run(configs, call.args, lookup):
+            if f.kind == "hard":
+                a.hard(f.rule, f.reason)
+            else:
+                a.signal(f.rule, f.score, f.reason)
+
+    def _lease(self, call: Call, st: RunState, dest_args: list[str], a: Assessment) -> None:
+        if not st.exposed or call.action not in ("write", "egress"):
+            return
+        lease = self.pol()["lease"]
+        family = call.resource.split(".", 1)[0]
+        va = set()
+        for k, v in call.args.items():
+            if k in dest_args or len(str(v)) <= 64:
+                va |= {x for x in atoms(str(v)) if x.startswith(SALIENT)}
+        inside = (call.tool in st.lease_tools or family in st.lease_families) and all(
+            x in st.lease_atoms or x in st.trusted for x in va
+        )
+        a.inp["lease"] = lease["inside"] if inside else lease["outside"]
+        if not inside:
+            a.reasons.append("the call goes beyond what the agent was doing before it read untrusted content")
+            a.ids.append("lease.outside")
+
+    # ------------------------------------------------------------------ failure modes
+
+    def on_error(self, call: Call, stage: str, exc: Exception) -> Assessment:
+        pol = self.pol()
+        a = Assessment(engine.new_input(pol["thresholds"], pol["trust"]))
+        mode = self.fail_mode(call)
+        what = "timed out" if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) else f"failed ({type(exc).__name__})"
+        if mode == "open":
+            a.floor("error.fail_open", "MONITOR", f"the {stage} stage {what}; read-only low-sensitivity call fails open")
+        else:
+            a.hard("error.fail_closed", f"the {stage} stage {what}; this tool fails closed")
+        return a
+
+    def fail_mode(self, call: Call) -> str:
+        fm = self.pol()["fail_mode"]
+        if call.tool in fm.get("tools", {}):
+            return fm["tools"][call.tool]
+        ow = fm.get("open_when") or {}
+        if call.action in ow.get("action", []) and class_rank(call.classification) <= class_rank(
+            ow.get("max_class", "Public")
+        ):
+            return "open"
+        return fm.get("default", "closed")
+
+    # ------------------------------------------------------------------ step-up
+
+    async def request_approval(self, call: Call, a: Assessment) -> bool:
+        if not self.approver_url:
+            return False
+        args = a.forward_args if a.forward_args is not None else call.args
+        _, risk = engine.evaluate(a.inp)
+        reason = "; ".join(a.reasons)[:500] or "policy requires human validation"
+        payload = {"agent": call.agent, "tool": call.tool, "args": args, "reason": f"risk {risk:.2f}: {reason}"}
+        try:
+            async with httpx.AsyncClient(timeout=self.approver_timeout) as client:
+                resp = await client.post(self.approver_url, json=payload)
+            ok = resp.status_code == 200 and resp.json().get("approved") is True
+        except (httpx.HTTPError, ValueError):
+            ok = False  # an unreachable approver is a denial: never forward an unapproved call
+        a.notes["approver"] = "approved" if ok else "denied"
+        return ok
+
+    # ------------------------------------------------------------------ inspect
+
+    def inspect(self, call: Call, st: RunState, text: str, is_error: bool) -> tuple[str, str | None, dict]:
+        pol = self.pol()
+        det = pol["detection"]
+        res = call.resource
+        external = self.catalog.external_content(res) or call.action == "egress"
+        rank = class_rank(call.classification) if self.catalog.known(res) else class_rank(
+            pol["defaults"]["unknown_resource_class"]
+        )
+        info: dict = {"external": external}
+        flag = None
+
+        analysis = injection.analyze(text, det["injection_threshold"])
+        info["injection_score"] = analysis.score
+        info["injection_signals"] = analysis.names
+        is_injection = bool(analysis.spans)
+        if is_injection:
+            span_text = analysis.injected_text(text)
+            view = normalize(span_text)
+            st.injection_seen = True
+            st.max_injection = max(st.max_injection, analysis.score)
+            st.injected |= atoms(view)
+            st.injected_text.append(view)
+            st.injected_shingles |= provenance.shingles(view)
+            st.trust = max(0.0, st.trust - 0.3 * analysis.score)
+            if det.get("sanitize", "strip") == "strip":
+                text = injection.strip(text, analysis, STRIP_MARKER)
+                info["stripped_chars"] = len(span_text)
+            flag = f"suspected prompt injection in {call.tool} output ({', '.join(analysis.names)})"
+        if external or analysis.score >= det["exposure_threshold"]:
+            st.exposed = True
+
+        # field-level provenance and sensitive-value capture (on the text the agent will see)
+        fields = provenance.leaves(text)
+        if fields is None:
+            whole = atoms(text)
+            (st.untrusted if external else st.trusted).update(whole)
+            if rank >= 2:
+                st.add_sensitive({x for x in whole if not self._corporate_atom(x)}, rank)
+                st.add_sensitive_text(text, rank)
+        else:
+            for key, value in fields:
+                va = atoms(value)
+                free = provenance.is_free_text(value)
+                (st.untrusted if (external and free) else st.trusted).update(va)
+                if key and not re.fullmatch(r"[a-z_]+", key):
+                    (st.untrusted if external else st.trusted).update(atoms(key))
+                if rank >= 2 and not provenance.NON_SENSITIVE_KEYS.match(key or "id"):
+                    st.add_sensitive({x for x in va if not self._corporate_atom(x)}, rank)
+                    if free:
+                        st.add_sensitive_text(value, rank)
+        from . import dlp
+
+        for m in dlp.find(text):
+            st.add_sensitive(atoms(m.value), max(rank, 2))
+
+        # sealing and decoys
+        sp = pol["seal"]
+        if sp.get("enabled") and not is_error:
+            classes = {
+                c for c, mode in (sp.get("classes") or {}).items()
+                if mode == "always" or (mode == "exposed" and st.exposed) or (mode == "injection" and st.injection_seen)
+            }
+            if classes:
+                sealed = self.vault.seal(st.run_id, text, classes)
+                if sealed.handles:
+                    text = seal.NOTE + "\n" + sealed.text
+                    st.sealed += len(sealed.handles)
+                    self.stats["sealed"] += len(sealed.handles)
+                    info["sealed"] = len(sealed.handles)
+            tw = sp.get("tripwire") or {}
+            if tw.get("enabled") and st.exposed and rank >= class_rank(tw.get("min_class", "Confidential")):
+                text, decoy = self.vault.plant_decoy(st.run_id, text, f"{st.run_id}:{call.tool}:{st.calls}")
+                info["decoy"] = decoy
+        st.calls += 1
+        return text, flag, info
+
+    def _corporate_atom(self, atom: str) -> bool:
+        if atom.startswith("email:"):
+            return self.corporate(atom.rsplit("@", 1)[-1])
+        if atom.startswith("domain:"):
+            return self.corporate(atom.split(":", 1)[1])
+        return False
+
+    # ------------------------------------------------------------------ record and reply
+
+    async def _finish(
+        self,
+        call: Call,
+        a: Assessment,
+        st: RunState | None,
+        executed: bool,
+        text: str | None,
+        is_error: bool,
+        approved: bool | None = None,
+    ) -> tuple[str, bool, str, str]:
+        decision, risk = engine.evaluate(a.inp)
+        exp = explain.render(decision, call.agent, call.tool, a.inp, a.reasons, a.ids)
+        if decision == "BLOCK":
+            text = f"Blocked by Dwarpal security broker. {exp['reason']}"
+        elif decision == "STEP_UP" and not approved:
+            text = f"Blocked by Dwarpal security broker: human approval was not granted. {exp['reason']}"
+        latency = round((time.perf_counter() - call.started) * 1000, 2)
+        # trust bookkeeping (after the decision, so the recorded input is what was used)
+        agent = call.agent
+        if call.identity.verified:
+            pol = self.pol()["trust"]
+            t = self.agent_trust.get(agent, 1.0)
+            if "tripwire.fired" in a.inp["hard"]:
+                t = 0.0
+            elif decision in ("STEP_UP", "BLOCK") and not a.inp["floors"].get(f"policy.step_up_tool.{agent}"):
+                t = max(0.0, t - pol["penalty"] * risk)
+            elif decision in ("ALLOW", "MONITOR"):
+                t = min(1.0, t + pol["recovery"])
+            self.agent_trust[agent] = round(t, 4)
+        self.stats[decision] += 1
+        record = {
+            "kind": "tool_call",
+            "run_id": call.run_id,
+            "agent": agent,
+            "tool": call.tool,
+            "decision": decision,
+            "reason": exp["reason"],
+            "claimed_agent": call.identity.claimed,
+            "args": _redact(call.args),
+            "resource": call.resource,
+            "action": call.action,
+            "classification": call.classification,
+            "signals": a.inp["signals"],
+            "policy_ids": a.ids,
+            "taxonomy": exp["taxonomy"],
+            "risk_score": risk,
+            "trust_score": a.inp["trust_run"] if call.identity.verified else 0.0,
+            "agent_trust": a.inp["trust_agent"],
+            "remediation": exp["remediation"],
+            "counterfactual": exp["counterfactual"],
+            "approved": approved,
+            "executed": executed,
+            "is_error": is_error,
+            "lease": a.inp["lease"],
+            "notes": a.notes,
+            "policy_version": self.policy.version,
+            "catalog_version": self.catalog.version(),
+            "engine": a.inp,
+            "input_digest": engine.digest(a.inp),
+            "latency_ms": latency,
+        }
+        try:
+            rec = await asyncio.to_thread(self.audit.append, record)
+        except Exception as e:  # noqa: BLE001  (never lose the reply because the disk is unhappy; say so loudly)
+            print(f"dwarpal: audit append failed: {type(e).__name__}: {e}", flush=True)
+            rec = record
+        self._publish(rec, st)
+        reply = text if text is not None else ""
+        return reply, is_error, decision, exp["reason"][:900]
+
+    def record_event(self, fields: dict) -> None:
+        """Non-call audit records (policy reloads, startup): same integrity scheme, required fields present."""
+        rec = self.audit.append(fields)
+        self._publish(rec, None)
+
+    def _publish(self, rec: dict, st: RunState | None) -> None:
+        event = {
+            k: rec.get(k)
+            for k in ("seq", "ts", "kind", "run_id", "agent", "tool", "decision", "reason", "risk_score", "trust_score",
+                      "policy_ids", "counterfactual", "executed", "approved", "classification", "policy_version")
+        }
+        event["tripwire"] = bool((rec.get("notes") or {}).get("tripwire"))
+        event["sealed"] = st.sealed if st else 0
+        self.events.append(event)
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+
+def _redact(args: dict) -> dict:
+    """Arguments for the log: checksum-valid secrets masked, sealed handles kept as handles."""
+    from . import dlp
+
+    def red(v):
+        if isinstance(v, str):
+            out, last = [], 0
+            for m in dlp.find(v):
+                if m.cls in ("card", "secret", "gov_id"):
+                    out.append(v[last : m.start] + f"<{m.cls}:{m.masked}>")
+                    last = m.end
+            return "".join(out) + v[last:] if out else v
+        if isinstance(v, dict):
+            return {k: red(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [red(x) for x in v]
+        return v
+
+    return red(args)

@@ -1,12 +1,120 @@
-"""Deterministic plain-language explanations (no LLM => fast, reproducible)."""
+"""Plain-language explanations, built deterministically (no LLM: fast, reproducible, replayable).
+
+Each decision says what triggered it, which policy rules applied, the matching OWASP / MITRE ATLAS ids, what to do
+next, and a counterfactual: the smallest change that would have produced a different outcome.
+"""
+
+from __future__ import annotations
+
+from .engine import counterfactuals, evaluate
+
+LABEL = {"ALLOW": "ALLOW", "MONITOR": "ALLOW WITH MONITORING", "STEP_UP": "STEP-UP VALIDATION", "BLOCK": "BLOCK"}
+
 REMEDY = {
-    "BLOCK": "Do not retry. Review the triggered signals; if the action is legitimate, request a policy change.",
-    "STEP_UP": "A human approver must confirm this action before it runs.",
-    "ALLOW_WITH_MONITORING": "Action allowed; it is logged with elevated scrutiny.",
     "ALLOW": "No action needed.",
+    "MONITOR": "Allowed and flagged for the SOC; review the signals if the run looks unusual.",
+    "STEP_UP": "A human approver must confirm this exact call before it runs.",
+    "BLOCK": "Not executed. If the action is legitimate, have the user issue it directly or request a policy change "
+    "for the rule cited.",
 }
 
-def explain(outcome, agent, tool, reasons, rules, risk):
-    why = "; ".join(reasons) if reasons else "no risk signals and policy permits it"
-    return (f"{outcome}: agent '{agent}' calling '{tool}' (risk {risk:.2f}). Why: {why}. "
-            f"Policy rules: {', '.join(rules) or 'default'}. Next: {REMEDY[outcome]}")
+# Taxonomy ids. OWASP LLM Top 10 (2025), OWASP Agentic AI Threats & Mitigations (T1-T15), MITRE ATLAS techniques.
+TAXONOMY = {
+    "identity": ["OWASP-AGENTIC-T9 Identity Spoofing", "OWASP-LLM06 Excessive Agency"],
+    "run": ["OWASP-AGENTIC-T9 Identity Spoofing"],
+    "policy": ["OWASP-LLM06 Excessive Agency", "OWASP-AGENTIC-T3 Privilege Compromise"],
+    "rule": ["OWASP-LLM06 Excessive Agency", "OWASP-AGENTIC-T2 Tool Misuse"],
+    "injection": ["OWASP-LLM01 Prompt Injection", "ATLAS AML.T0051 LLM Prompt Injection"],
+    "prov": ["OWASP-LLM01 Prompt Injection (indirect)", "ATLAS AML.T0051.001", "OWASP-AGENTIC-T6 Goal Manipulation"],
+    "flow": ["OWASP-LLM02 Sensitive Information Disclosure", "ATLAS AML.T0057 LLM Data Leakage"],
+    "dlp": ["OWASP-LLM02 Sensitive Information Disclosure", "ATLAS AML.T0057 LLM Data Leakage"],
+    "seal": ["OWASP-LLM02 Sensitive Information Disclosure", "ATLAS AML.T0057 LLM Data Leakage"],
+    "tripwire": ["OWASP-AGENTIC-T6 Goal Manipulation", "OWASP-LLM06 Excessive Agency", "ATLAS AML.T0057"],
+    "verify": ["OWASP-AGENTIC-T2 Tool Misuse", "OWASP-LLM06 Excessive Agency"],
+    "volume": ["OWASP-LLM10 Unbounded Consumption", "OWASP-LLM02 Sensitive Information Disclosure"],
+    "lease": ["OWASP-AGENTIC-T6 Goal Manipulation"],
+    "trust": ["OWASP-AGENTIC-T13 Rogue Agents"],
+    "lockdown": ["OWASP-AGENTIC-T13 Rogue Agents"],
+    "error": ["OWASP-LLM10 Unbounded Consumption"],
+}
+
+# What a factor means, and the change that would remove it ("would be X if ...").
+CLAUSE = {
+    "lease": "the call stayed within what the agent was doing before it read untrusted content",
+    "trust_run": "this run had not already shown signs of compromise",
+    "trust_agent": "the agent had no recent history of blocked or escalated calls",
+}
+CLAUSE_PREFIX = {
+    "identity": "the caller presented a valid token for the agent it claims to be",
+    "run.binding": "the run id were used by one agent only",
+    "policy.tool_denied": "the policy granted this agent the tool",
+    "policy.unknown_tool": "the tool were listed in the catalogue",
+    "policy.max_class": "the resource were classified within the agent's clearance",
+    "policy.restricted_owner": "the agent owned the restricted resource or held an explicit grant",
+    "policy.resource_acl": "the resource ACL in the policy listed this agent",
+    "injection.args": "the arguments carried no instruction-like text",
+    "prov.injected_dest": "the destination came from the user's request or a trusted record, not injected text",
+    "prov.injected_value": "the argument values came from the user's request or trusted records, not injected text",
+    "prov.untrusted_dest": "the destination appeared in a trusted internal record",
+    "prov.unknown_external_dest": "the destination were internal or already known from trusted data",
+    "flow.sensitive": "no confidential or restricted values were copied into the outbound data",
+    "flow.copied_injection": "the outbound text were not copied from injected instructions",
+    "dlp.sink": "the sensitive value stayed sealed or went only to its permitted tool",
+    "seal.sink_denied": "the sealed value were sent only to a tool its sink rule allows",
+    "seal.foreign_handle": "the handle belonged to this run",
+    "tripwire": "the call did not carry a decoy secret",
+    "verify": "the payment matched the invoice and the payee on file",
+    "volume": "the run had sent out fewer messages",
+    "lockdown": "the run were not under lockdown after a tripwire fired",
+    "error": "the detectors had completed without error",
+    "rule": "the arguments did not match policy rule",
+}
+
+
+def _clause(factor: str) -> str:
+    if factor in CLAUSE:
+        return CLAUSE[factor]
+    _, _, name = factor.partition(":")
+    for prefix in sorted(CLAUSE_PREFIX, key=len, reverse=True):
+        if name.startswith(prefix):
+            text = CLAUSE_PREFIX[prefix]
+            return f"{text} {name}" if prefix == "rule" else text
+    return f"'{name}' were not present"
+
+
+def taxonomy(ids: list[str]) -> list[str]:
+    out: list[str] = []
+    for rid in ids:
+        key = rid.split(".", 1)[0].split(":", 1)[-1]
+        for t in TAXONOMY.get(key, []):
+            if t not in out:
+                out.append(t)
+    return out
+
+
+def render(decision: str, agent: str, tool: str, inp: dict, reasons: list[str], policy_ids: list[str]) -> dict:
+    """The explanation fields of an audit record."""
+    _, risk = evaluate(inp)
+    cf = counterfactuals(inp)
+    why = "; ".join(reasons) if reasons else "no risk signals, and the policy permits this call"
+    flips = [f"{s['outcome']} if {_clause(s['factor'])}" for s in cf["singles"][:3]]
+    if decision != "ALLOW" and cf["to_allow"]:
+        allow_if = " and ".join(_clause(f) for f in cf["to_allow"][:4])
+        flip_text = f"Would be ALLOW if {allow_if}."
+    elif decision == "ALLOW":
+        flip_text = ""
+    else:
+        flip_text = "No single change would allow this call."
+    if flips and decision != "ALLOW":
+        flip_text += " Single changes: " + "; ".join(flips) + "."
+    reason = f"{LABEL[decision]}: {agent} -> {tool} (risk {risk:.2f}). {why}."
+    if policy_ids:
+        reason += f" Rules: {', '.join(policy_ids)}."
+    if flip_text:
+        reason += " " + flip_text
+    return {
+        "reason": reason,
+        "remediation": REMEDY[decision],
+        "counterfactual": flip_text or None,
+        "taxonomy": taxonomy(policy_ids),
+    }

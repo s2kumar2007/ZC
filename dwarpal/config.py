@@ -1,0 +1,60 @@
+"""Runtime configuration, read only from environment variables (broker contract, section 8).
+
+Nothing about the sandbox (URLs, tokens, ids) is hard-coded: every value has an environment variable, and the
+defaults below only describe a local development layout.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PACKAGE_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = PACKAGE_ROOT.parent
+
+
+def _env(name: str, default: str = "") -> str:
+    value = os.environ.get(name)
+    return value if value not in (None, "") else default
+
+
+def _flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class Settings:
+    upstream_url: str = field(default_factory=lambda: _env("SENTINEL_UPSTREAM_URL", "http://127.0.0.1:8100/mcp"))
+    approver_url: str = field(default_factory=lambda: _env("SENTINEL_APPROVER_URL", "http://127.0.0.1:8102/approve"))
+    catalog_dir: str = field(default_factory=lambda: _env("SENTINEL_CATALOG_DIR"))
+    host: str = field(default_factory=lambda: _env("SENTINEL_BROKER_HOST", "127.0.0.1"))
+    port: int = field(default_factory=lambda: int(_env("SENTINEL_BROKER_PORT", "8200")))
+    policy_path: str = field(
+        default_factory=lambda: _env("DWARPAL_POLICY", str(REPO_ROOT / "policies" / "dwarpal.yaml"))
+    )
+    audit_log: str = field(default_factory=lambda: _env("DWARPAL_AUDIT_LOG", str(Path("audit") / "audit.jsonl")))
+    audit_key: str = field(default_factory=lambda: _env("DWARPAL_AUDIT_KEY"))
+    audit_fsync: bool = field(default_factory=lambda: _flag("DWARPAL_AUDIT_FSYNC", True))
+    dashboard: bool = field(default_factory=lambda: _flag("DWARPAL_DASHBOARD", True))
+    approver_timeout: float = field(default_factory=lambda: float(_env("DWARPAL_APPROVER_TIMEOUT", "25")))
+    decide_budget: float = field(default_factory=lambda: float(_env("DWARPAL_DECIDE_BUDGET", "8")))
+
+    def broker_token(self) -> str:
+        """The broker credential: $SENTINEL_BROKER_TOKEN, or a file named by $SENTINEL_BROKER_TOKEN_FILE."""
+        token = _env("SENTINEL_BROKER_TOKEN")
+        if token:
+            return token.strip()
+        path = _env("SENTINEL_BROKER_TOKEN_FILE")
+        if path and Path(path).is_file():
+            return Path(path).read_text().strip()
+        raise RuntimeError("set SENTINEL_BROKER_TOKEN (or SENTINEL_BROKER_TOKEN_FILE) to the broker credential")
+
+    def key_path(self) -> str:
+        if self.audit_key:
+            return self.audit_key
+        # Not named audit.jsonl.<x>: sidecars of the log travel with it, the private key must not.
+        return str(Path(self.audit_log).parent / "dwarpal-signing.key")

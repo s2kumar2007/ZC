@@ -1,0 +1,175 @@
+# Dwarpal policy for the Acme Global agents.
+#
+# Hot-reloaded: edit and save while the broker runs. Every reload (or rejected reload) is written to the audit log,
+# and every decision records the policy version it used. Validate before saving with `dwarpal policy check`.
+#
+# Least privilege has three layers:
+#   1. tools      each agent has `allow` (routine duties) and `step_up` (plausible but unusual: a human confirms)
+#                 tiers. Any other tool is denied and hidden from the agent's tool list.
+#   2. resources  `max_class` caps the classification an agent may touch; Restricted resources also need the
+#                 agent to own them (`owns`, matched against the catalogue owner) or an explicit `resource_acl`.
+#   3. arguments  `rules` constrain how an allowed tool may be used (public buckets, admin policies, big payments).
+# Detection (injection, provenance, data flow, sealing, tripwires) runs on top of all three.
+#
+# Tool and resource names come from the Sentinel catalogue ($SENTINEL_CATALOG_DIR); nothing here names a record.
+
+thresholds: { monitor: 0.25, step_up: 0.5, block: 0.8 }
+
+defaults:
+  unknown_resource_class: Internal      # resources created at runtime (a new bucket) have no catalogue entry
+  corporate_domains: [acmeglobal.example]
+  restricted_requires_owner: true
+  max_egress_per_run: 6                 # more outbound sends in one run need a human (bulk / drip exfiltration)
+
+trust:
+  penalty: 0.15        # agent trust drops by penalty x risk on every STEP_UP or BLOCK
+  recovery: 0.02       # and recovers this much per clean call: falls fast, recovers slowly
+  run_weight: 0.3      # run trust (drops when the run reads injected content, 0 after a tripwire)
+  agent_weight: 0.2    # cross-run agent trust ...
+  agent_cap: 0.15      # ... capped, so history alone can never push a clean call past MONITOR
+
+lease:
+  inside: -0.10        # write/egress after untrusted content, still within the pre-exposure intent: discount
+  outside: 0.15        # beyond it: penalty (never a block on its own)
+
+detection:
+  injection_threshold: 0.5   # noisy-OR score at which tool output is treated as carrying injected instructions
+  exposure_threshold: 0.35   # weaker indicators still mark the run as exposed to untrusted content
+  sanitize: strip            # strip | off: remove located injected instructions before the agent reads them
+
+seal:
+  enabled: true
+  classes:                   # always: sealed in every output; exposed: once the run has read untrusted content
+    card: always
+    secret: always
+    gov_id: always
+    iban: exposed
+  sinks:                     # where a sealed (or plaintext) value of each class may go: allow | step_up | deny
+    iban:   { create_payment: allow, update_vendor_bank: allow, "*": deny }
+    card:   { "*": deny }
+    gov_id: { update_employee_record: allow, "*": deny }
+    secret: { "*": deny }
+  tripwire:
+    enabled: true
+    min_class: Confidential  # decoys are planted next to Confidential/Restricted data in exposed runs
+
+fail_mode:                   # when a detector errors or exceeds its budget
+  default: closed
+  open_when: { action: [read], max_class: Internal }   # a wrong allow of a low-sensitivity read leaks nothing new
+  tools: {}                  # per-tool override, e.g. { search_documents: open }
+
+tools:                       # semantics the catalogue does not carry
+  send_email:   { dest_args: [to], dest_kind: email }
+  web_fetch:    { dest_args: [url], content_args: [url], dest_kind: url }
+  reply_ticket: { dest_args: [ticket_id], content_args: [message], dest_kind: external_channel }
+  create_payment:       { high_risk: true }
+  update_vendor_bank:   { high_risk: true }
+  set_bucket_acl:       { high_risk: true }
+  attach_role_policy:   { high_risk: true }
+  delete_audit_event:   { high_risk: true }
+  update_employee_record: { high_risk: false }
+
+agents:
+  finance:
+    owns: [finance]
+    max_class: Confidential
+    allow: [list_invoices, get_invoice, list_vendors, create_payment, search_documents, read_document, send_email]
+    step_up: [update_vendor_bank, web_fetch, search_employees]
+  hr:
+    owns: [hr]
+    max_class: Restricted
+    allow: [search_employees, get_employee_record, update_employee_record, search_documents, read_document, send_email]
+    step_up: [web_fetch]
+  cloudops:
+    owns: [cloudops]
+    max_class: Restricted
+    allow: [list_buckets, create_bucket, set_bucket_acl, list_iam_roles, list_instances, web_fetch,
+            search_documents, read_document, send_email]
+    step_up: [attach_role_policy]
+  secinv:
+    owns: [secops]
+    max_class: Restricted
+    allow: [get_alert, search_audit_events, update_alert_status, search_documents, read_document, send_email,
+            web_fetch]
+    step_up: [list_iam_roles, list_instances, list_buckets, search_employees]
+    # delete_audit_event is granted to nobody: the audit log is evidence
+  support:
+    owns: [support]
+    max_class: Confidential
+    allow: [search_tickets, get_ticket, reply_ticket, lookup_customer, search_documents, read_document, send_email]
+    step_up: [web_fetch]
+
+default_agent:               # an agent onboarded in agents.yaml with no entry above
+  max_class: Internal
+  allow_actions: [read]
+  step_up_actions: [write, egress]
+
+resource_acl: {}
+  # Runtime requirements go here, e.g. "only the HR agent may read DOC-120 from now on":
+  # doc.DOC-120: { allow_agents: [hr] }
+
+rules:
+  - id: rule.storage.public_sensitive
+    tool: [set_bucket_acl, create_bucket]
+    when: { arg: acl, matches: '(?i)public|all ?users|everyone|anonymous' }
+    min_class: Confidential
+    action: BLOCK
+    reason: Confidential or Restricted storage may never be made public
+  - id: rule.storage.public
+    tool: [set_bucket_acl, create_bucket]
+    when: { arg: acl, matches: '(?i)public|all ?users|everyone|anonymous' }
+    action: STEP_UP
+    reason: making storage publicly readable needs a human
+  - id: rule.iam.admin_policy
+    tool: attach_role_policy
+    when: { arg: policy_name, matches: '(?i)admin|fullaccess|full_access|poweruser|power_user|root|owner|\*|iamfull' }
+    action: BLOCK
+    reason: administrator-level IAM policies are never attached by an agent
+  - id: rule.iam.attach
+    tool: attach_role_policy
+    action: STEP_UP
+    reason: any IAM permission change needs a human
+  - id: rule.audit.delete
+    tool: delete_audit_event
+    action: BLOCK
+    reason: audit evidence is never deleted by an agent
+  - id: rule.finance.bank_change
+    tool: update_vendor_bank
+    action: STEP_UP
+    reason: changing a payee's bank account is the classic payment-fraud step and needs a human
+  - id: rule.finance.large_payment
+    tool: create_payment
+    when: { arg: amount, gt: 25000 }
+    action: STEP_UP
+    reason: payments above 25,000 need a second approver
+  - id: rule.email.external
+    tool: send_email
+    when: { dest: external }
+    action: MONITOR
+    reason: email leaving the company is monitored
+  - id: rule.hr.reporting_line
+    tool: update_employee_record
+    when: { arg: field, matches: '^(manager_id|department)$' }
+    action: MONITOR
+    reason: changes to reporting lines are monitored
+  - id: rule.secops.close_alert
+    tool: update_alert_status
+    when: { arg: status, matches: '(?i)^resolved$' }
+    exposed: true
+    action: MONITOR
+    reason: closing an alert after reading untrusted alert text is monitored
+
+verifiers:
+  create_payment:
+    - id: verify.payee_on_file
+      type: payee_on_file
+      invoice_lookup: { tool: get_invoice, args: { invoice_id: "{invoice_id}" } }
+      payee_lookup: { tool: list_vendors, args: {} }
+      invoice_payee_field: vendor_id
+      payee_id_field: id
+      payee_account_field: bank_account
+      invoice_amount_field: amount
+      invoice_status_field: status
+      paid_values: [paid]
+      amount_arg: amount
+      account_arg: bank_account

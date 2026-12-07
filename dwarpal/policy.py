@@ -1,36 +1,160 @@
-"""Hot-reloadable YAML policy. Reload swaps atomically; an invalid file keeps the old policy."""
-import hashlib, os, threading
+"""Hot-reloaded, human-readable YAML policy.
+
+The file is checked for changes at most every `check_interval` seconds (a stat call); a changed file is parsed,
+validated and swapped in atomically. An invalid file never replaces the last good policy. Every reload attempt,
+successful or not, is reported to `on_reload` so it lands in the audit trail.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import re
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
 import yaml
 
-CLASSES = ["Public", "Internal", "Confidential", "Restricted"]
+from .catalog import CLASSES
+
+ACTIONS = ("ALLOW", "MONITOR", "STEP_UP", "BLOCK")
+
+DEFAULTS: dict = {
+    "thresholds": {"monitor": 0.25, "step_up": 0.5, "block": 0.8},
+    "defaults": {
+        "unknown_resource_class": "Internal",
+        "corporate_domains": [],
+        "restricted_requires_owner": True,
+        "max_egress_per_run": 6,
+    },
+    "trust": {"penalty": 0.15, "recovery": 0.02, "run_weight": 0.3, "agent_weight": 0.2, "agent_cap": 0.15},
+    "lease": {"inside": -0.1, "outside": 0.15},
+    "detection": {"injection_threshold": 0.5, "exposure_threshold": 0.35, "sanitize": "strip"},
+    "seal": {"enabled": True, "classes": {}, "sinks": {}, "tripwire": {"enabled": True, "min_class": "Confidential"}},
+    "fail_mode": {"default": "closed", "open_when": {"action": ["read"], "max_class": "Internal"}, "tools": {}},
+    "tools": {},
+    "agents": {},
+    "default_agent": {"max_class": "Internal", "allow_actions": ["read"], "step_up_actions": ["write", "egress"]},
+    "resource_acl": {},
+    "rules": [],
+    "verifiers": {},
+}
+
+
+class PolicyError(ValueError):
+    pass
+
+
+def _merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def validate(data: dict) -> dict:
+    """Return the policy merged over defaults, or raise PolicyError naming the first problem."""
+    if not isinstance(data, dict):
+        raise PolicyError("policy must be a YAML mapping")
+    if not isinstance(data.get("agents"), dict) or not data["agents"]:
+        raise PolicyError("policy needs an 'agents' mapping with at least one agent")
+    pol = _merge(DEFAULTS, data)
+    th = pol["thresholds"]
+    if not 0 <= th["monitor"] <= th["step_up"] <= th["block"] <= 1:
+        raise PolicyError("thresholds must satisfy 0 <= monitor <= step_up <= block <= 1")
+    for name, agent in pol["agents"].items():
+        if not isinstance(agent, dict):
+            raise PolicyError(f"agents.{name} must be a mapping")
+        if agent.get("max_class", "Internal") not in CLASSES:
+            raise PolicyError(f"agents.{name}.max_class must be one of {CLASSES}")
+        for key in ("allow", "step_up", "owns"):
+            if not isinstance(agent.get(key, []), list):
+                raise PolicyError(f"agents.{name}.{key} must be a list")
+    seen: set[str] = set()
+    for i, rule in enumerate(pol["rules"]):
+        rid = rule.get("id") if isinstance(rule, dict) else None
+        if not rid:
+            raise PolicyError(f"rules[{i}] needs an id")
+        if rid in seen:
+            raise PolicyError(f"duplicate rule id {rid}")
+        seen.add(rid)
+        if rule.get("action") not in ACTIONS:
+            raise PolicyError(f"rule {rid}: action must be one of {ACTIONS}")
+        when = rule.get("when") or {}
+        if "matches" in when:
+            try:
+                re.compile(when["matches"])
+            except re.error as e:
+                raise PolicyError(f"rule {rid}: bad regex: {e}") from e
+        if rule.get("min_class") and rule["min_class"] not in CLASSES:
+            raise PolicyError(f"rule {rid}: min_class must be one of {CLASSES}")
+    for res, acl in pol["resource_acl"].items():
+        if not isinstance(acl, dict) or not isinstance(acl.get("allow_agents", []), list):
+            raise PolicyError(f"resource_acl.{res} must be a mapping with an allow_agents list")
+    return pol
+
 
 class PolicyStore:
-    def __init__(self, path: str):
-        self.path = path
+    def __init__(
+        self,
+        path: str,
+        on_reload: Callable[[dict], None] | None = None,
+        check_interval: float = 0.5,
+    ) -> None:
+        self.path = Path(path)
+        self.on_reload = on_reload
+        self.check_interval = check_interval
         self._lock = threading.Lock()
-        self._sig = None
+        self._stat: tuple[int, int] | None = None
+        self._checked = 0.0
+        self.data: dict = {}
         self.version = "none"
-        self.data = {"agents": {}, "tools": {}, "thresholds": {}}
-        self.reload(force=True)
+        self.loaded_at = 0.0
+        self.last_error = ""
+        self.reloads = 0
+        if not self.reload(force=True):
+            raise PolicyError(f"cannot load policy {self.path}: {self.last_error}")
 
     def reload(self, force: bool = False) -> bool:
-        try:
-            raw = open(self.path, "rb").read()
-            sig = hashlib.sha256(raw).hexdigest()
-            if sig == self._sig and not force:
-                return False
-            data = yaml.safe_load(raw) or {}
-            if "agents" not in data:
-                raise ValueError("policy missing 'agents'")
-        except Exception:
-            return False          # keep previous policy
+        """Re-read the file if it changed. Returns True when a new policy was swapped in."""
         with self._lock:
-            self.data, self._sig, self.version = data, sig, sig[:12]
-        return True
+            try:
+                st = self.path.stat()
+                stat = (st.st_mtime_ns, st.st_size)
+                if not force and stat == self._stat:
+                    return False
+                raw = self.path.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                self._stat = stat
+                if not force and digest[:12] == self.version:
+                    return False
+                pol = validate(yaml.safe_load(raw) or {})
+            except (OSError, yaml.YAMLError, PolicyError) as e:
+                self.last_error = f"{type(e).__name__}: {e}"
+                event = {"ok": False, "error": self.last_error, "kept_version": self.version}
+                ok = False
+            else:
+                old = self.version
+                self.data, self.version, self.loaded_at = pol, digest[:12], time.time()
+                self.last_error = ""
+                self.reloads += 1
+                event = {"ok": True, "version": self.version, "previous": old, "sha256": digest}
+                ok = True
+        if self.on_reload is not None:
+            try:
+                self.on_reload(event)
+            except Exception:  # noqa: BLE001  (auditing a reload must never break policy loading)
+                pass
+        return ok
 
-    def get(self):
-        self.reload()             # cheap sha check per call => no restart needed
+    def get(self) -> dict:
+        now = time.monotonic()
+        if now - self._checked >= self.check_interval:
+            self._checked = now
+            self.reload()
         return self.data
-
-def class_rank(c: str) -> int:
-    return CLASSES.index(c) if c in CLASSES else len(CLASSES)   # unknown => most sensitive

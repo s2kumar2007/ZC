@@ -1,0 +1,2 @@
+[console_scripts]
+dwarpal = dwarpal.cli:main

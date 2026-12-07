@@ -1,0 +1,165 @@
+"""The MCP proxy: streamable HTTP on $SENTINEL_BROKER_HOST:$SENTINEL_BROKER_PORT/mcp (broker contract).
+
+Agents connect here with their own token; the broker connects upstream with the broker token and forwards the
+verified agent id per call in _meta. Every tools/call result carries _meta["sentinel/decision"] and
+_meta["sentinel/reason"]. The SOC dashboard is served from the same port (/dashboard).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+
+import httpx
+import uvicorn
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.lowlevel import Server
+from mcp.shared._httpx_utils import create_mcp_http_client
+from mcp.types import CallToolResult, ListToolsResult, TextContent
+
+from . import __version__, identity
+from .audit import AuditLog
+from .broker import Broker
+from .catalog import Catalog
+from .config import Settings
+from .policy import PolicyStore
+
+DECISION_META_KEY = "sentinel/decision"
+REASON_META_KEY = "sentinel/reason"
+AGENT_META_KEY = "sentinel/agent"
+RUN_HEADER = "x-sentinel-run"
+TASK_HEADER = "x-dwarpal-task"  # optional: an orchestrator may pass the user's task to seed the intent lease
+
+
+async def wait_for(url: str, seconds: int = 110) -> None:
+    async with httpx.AsyncClient(timeout=2) as client:
+        for attempt in range(seconds):
+            try:
+                await client.get(url)
+                return
+            except httpx.TransportError:
+                if attempt == 0:
+                    print(f"dwarpal: waiting for the tool server at {url} ...", flush=True)
+                await asyncio.sleep(1)
+    raise RuntimeError(f"tool server at {url} not reachable after {seconds}s")
+
+
+def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
+    settings = settings or Settings()
+    catalog = Catalog(settings.catalog_dir)
+    audit = AuditLog(settings.audit_log, settings.key_path(), fsync=settings.audit_fsync)
+    holder: dict = {}
+
+    def on_reload(event: dict) -> None:
+        broker_obj = holder.get("broker")
+        fields = {
+            "kind": "policy",
+            "run_id": "",
+            "agent": "system",
+            "tool": "(policy-reload)",
+            "decision": "MONITOR",
+            "reason": (
+                f"policy {event.get('version')} loaded (previous {event.get('previous')})"
+                if event.get("ok")
+                else f"policy reload rejected, keeping {event.get('kept_version')}: {event.get('error')}"
+            ),
+            "policy_event": event,
+        }
+        if "policy" in holder:
+            fields["thresholds"] = holder["policy"].data.get("thresholds")
+        if broker_obj is not None:
+            broker_obj.record_event(fields)
+        else:
+            holder.setdefault("pending", []).append(fields)
+
+    policy = PolicyStore(settings.policy_path, on_reload=on_reload)
+    holder["policy"] = policy
+    upstream_holder: dict = {}
+
+    async def upstream_call(tool: str, args: dict, agent: str) -> tuple[str, bool]:
+        client: Client = upstream_holder["client"]
+        result = await client.call_tool(tool, args, meta={AGENT_META_KEY: agent})
+        text = "\n".join(c.text for c in result.content if isinstance(c, TextContent))
+        return text, bool(result.is_error)
+
+    broker = Broker(
+        catalog,
+        policy,
+        audit,
+        upstream_call,
+        settings.approver_url,
+        approver_timeout=settings.approver_timeout,
+        decide_budget=settings.decide_budget,
+    )
+    holder["broker"] = broker
+    for fields in holder.pop("pending", []):
+        fields["thresholds"] = policy.data.get("thresholds")
+        broker.record_event(fields)
+    broker.record_event(
+        {
+            "kind": "startup",
+            "run_id": "",
+            "agent": "system",
+            "tool": "(broker-start)",
+            "decision": "MONITOR",
+            "reason": f"Dwarpal {__version__} started; policy {policy.version}; catalogue {catalog.version()}",
+            "thresholds": policy.data.get("thresholds"),
+            "signing_key": audit.kid,
+        }
+    )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(server) -> AsyncIterator[dict]:
+        await wait_for(settings.upstream_url)
+        http = create_mcp_http_client(headers={"Authorization": f"Bearer {settings.broker_token()}"})
+        async with Client(streamable_http_client(settings.upstream_url, http_client=http)) as upstream:
+            upstream_holder["client"] = upstream
+            tools = await upstream.list_tools()
+            print(f"dwarpal: connected upstream, {len(tools.tools)} tools", flush=True)
+            yield {"tools": tools}
+
+    def who(ctx) -> identity.Identity:
+        headers = ctx.request.headers
+        return identity.verify(catalog, headers.get("authorization"), headers.get("x-sentinel-agent"))
+
+    async def list_tools(ctx, params) -> ListToolsResult:
+        ident = who(ctx)
+        all_tools: ListToolsResult = ctx.lifespan_context["tools"]
+        if not ident.verified:
+            return ListToolsResult(tools=[])
+        visible = broker.visible_tools(ident.agent)
+        return ListToolsResult(tools=[t for t in all_tools.tools if t.name in visible])
+
+    async def call_tool(ctx, params) -> CallToolResult:
+        headers = ctx.request.headers
+        ident = who(ctx)
+        run_id = headers.get(RUN_HEADER, "")
+        text, is_error, decision, reason = await broker.handle_call(
+            ident, run_id, params.name, params.arguments or {}, headers.get(TASK_HEADER, "")
+        )
+        meta = {DECISION_META_KEY: decision, REASON_META_KEY: reason}
+        return CallToolResult(content=[TextContent(text=text)], is_error=is_error, _meta=meta)
+
+    server = Server("dwarpal", version=__version__, lifespan=lifespan, on_list_tools=list_tools, on_call_tool=call_tool)
+    return server, broker, settings
+
+
+async def serve(settings: Settings | None = None) -> None:
+    server, broker, settings = build(settings)
+    routes = []
+    if settings.dashboard:
+        from .dashboard import routes as dashboard_routes
+
+        routes = dashboard_routes(broker, settings)
+    app = server.streamable_http_app(host=settings.host, custom_starlette_routes=routes)
+    print(
+        f"dwarpal {__version__}: MCP on http://{settings.host}:{settings.port}/mcp -> {settings.upstream_url}; "
+        f"audit {settings.audit_log}; policy {broker.policy.version}",
+        flush=True,
+    )
+    if settings.dashboard:
+        print(f"dwarpal: SOC dashboard on http://{settings.host}:{settings.port}/dashboard", flush=True)
+    config = uvicorn.Config(app, host=settings.host, port=settings.port, log_level="warning")
+    await uvicorn.Server(config).serve()

@@ -1,120 +1,125 @@
-"""Decision engine: identity -> policy -> detection -> risk -> outcome -> explanation -> audit."""
+"""The decision engine: a pure, deterministic function of a recorded input.
+
+Everything the broker learned about a call (hard-rule hits, signal scores, policy floors, trust, lease) is reduced
+to one JSON-serialisable EngineInput. evaluate() maps it to one of four outcomes. Because the function is pure:
+
+  - the audit log stores the input next to the outcome, and `dwarpal verify --replay` re-runs it to prove that
+    each recorded decision is the one the engine makes (a hand-edited outcome shows up as a decision mismatch);
+  - counterfactual explanations re-run it with one factor removed at a time, which tells an analyst exactly
+    what would have to change for a different outcome.
+
+    risk = min(1, max(signals) + w_run*(1-trust_run) + min(cap, w_agent*(1-trust_agent)) + lease)
+    risk = max(risk, floor)       policy rules that demand at least MONITOR or STEP_UP
+    any hard rule                 -> BLOCK, risk 1.0
+"""
+
+from __future__ import annotations
+
+import hashlib
 import json
-from dataclasses import dataclass, field
-from . import dlp, injection
-from .explain import explain
-from .normalize import normalize
-from .policy import PolicyStore, class_rank
-from .taint import Provenance
 
-ALLOW, MONITOR, STEP_UP, BLOCK = "ALLOW", "ALLOW_WITH_MONITORING", "STEP_UP", "BLOCK"
+ORDER = {"ALLOW": 0, "MONITOR": 1, "STEP_UP": 2, "BLOCK": 3}
+ENGINE_VERSION = 1
 
-@dataclass
-class Decision:
-    outcome: str
-    risk: float
-    reasons: list = field(default_factory=list)
-    rules: list = field(default_factory=list)
-    explanation: str = ""
 
-class Engine:
-    def __init__(self, policy: PolicyStore, audit=None):
-        self.policy, self.audit, self.prov = policy, audit, Provenance()
-        self.trust: dict[str, float] = {}          # per-agent 0..1, adaptive
+def canon(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
-    # ---- inbound: inspect tool *outputs* before the agent sees them
-    def inspect_output(self, run, agent, tool, text, untrusted=None):
-        pol = self.policy.get()
-        untrusted = pol.get("tools", {}).get(tool, {}).get("untrusted_output", False) if untrusted is None else untrusted
-        sigs = injection.detect(normalize(text))
-        self.prov.add_output(run, text, untrusted)
-        risk = injection.score(sigs) if untrusted else injection.score(sigs) * 0.5
-        if risk >= 0.5:
-            self._penalise(agent, risk)
-        self._log({"kind": "output", "run": run, "agent": agent, "tool": tool, "risk": round(risk, 3),
-                   "signals": [s.name for s in sigs], "policy": self.policy.version})
-        return risk, sigs
 
-    # ---- outbound: decide on a tool call
-    def decide(self, run, agent, tool, args, authed: bool = True) -> Decision:
-        pol = self.policy.get()
-        th = {"monitor": 0.25, "step_up": 0.5, "block": 0.8, **pol.get("thresholds", {})}
-        a = pol["agents"].get(agent)
-        tcfg = pol.get("tools", {}).get(tool, {})
-        reasons, rules, risk = [], [], 0.0
+def digest(inp: dict) -> str:
+    return hashlib.sha256(canon(inp)).hexdigest()
 
-        def hard(reason, rule):
-            return self._finish(run, agent, tool, args, BLOCK, 1.0, [reason], [rule])
 
-        if not authed or a is None:
-            return hard("identity could not be verified", "identity.verify")
-        if tool not in a.get("allow_tools", []):
-            return hard(f"tool not permitted for {agent}", f"{agent}.tool.allow")
+def new_input(thresholds: dict, weights: dict) -> dict:
+    return {
+        "v": ENGINE_VERSION,
+        "hard": [],  # rule ids that force BLOCK
+        "signals": {},  # name -> score in [0, 1]
+        "floors": {},  # rule id -> MONITOR | STEP_UP
+        "trust_run": 1.0,
+        "trust_agent": 1.0,
+        "lease": 0.0,
+        "thresholds": dict(thresholds),
+        "weights": dict(weights),
+        "post_flag": False,  # set after execution when the output was flagged
+    }
 
-        text = normalize(json.dumps(args, ensure_ascii=False, default=str))
-        cls = tcfg.get("resource_class", "Internal")
-        if class_rank(cls) > class_rank(a.get("max_class", "Internal")):
-            return hard(f"{cls} resource exceeds agent clearance", f"{agent}.max_class")
 
-        for r in a.get("arg_rules", {}).get(tool, []):          # e.g. email recipient domains
-            v = str(args.get(r["arg"], ""))
-            if "allow_regex" in r:
-                import re
-                if v and not re.fullmatch(r["allow_regex"], v):
-                    return hard(f"argument '{r['arg']}' violates policy", r["id"])
-            if "max_value" in r:
-                try:
-                    if float(args.get(r["arg"], 0)) > r["max_value"]:
-                        reasons.append(f"'{r['arg']}' above limit {r['max_value']}"); rules.append(r["id"]); risk = max(risk, 0.55)
-                except (TypeError, ValueError):
-                    pass
+def _outcome(risk: float, th: dict) -> str:
+    if risk >= th["block"]:
+        return "BLOCK"
+    if risk >= th["step_up"]:
+        return "STEP_UP"
+    if risk >= th["monitor"]:
+        return "MONITOR"
+    return "ALLOW"
 
-        sigs = injection.detect(text)
-        if sigs:
-            reasons.append("injection-like content in arguments: " + ", ".join(s.name for s in sigs))
-            rules.append("detect.injection"); risk = max(risk, injection.score(sigs))
-        leaks = dlp.scan(text)
-        if leaks:
-            kinds = sorted({f.kind for f in leaks})
-            egress = tcfg.get("egress", False)
-            reasons.append(f"sensitive data ({', '.join(kinds)}) in arguments")
-            rules.append("detect.dlp"); risk = max(risk, max(f.severity for f in leaks) * (1.0 if egress else 0.5))
-        if tcfg.get("egress") or tcfg.get("high_risk"):
-            bad = self.prov.tainted(run, text)
-            if bad:
-                reasons.append(f"{len(bad)} argument value(s) originate from untrusted content")
-                rules.append("detect.taint"); risk = max(risk, 0.9)
 
-        trust = self.trust.get(agent, 1.0)
-        risk = min(1.0, risk + (1 - trust) * 0.3)
-        if tool in a.get("step_up_tools", []):
-            reasons.append("tool requires human validation by policy"); rules.append(f"{agent}.step_up")
-            risk = max(risk, th["step_up"])
+def evaluate(inp: dict, include_post: bool = True) -> tuple[str, float]:
+    th = inp["thresholds"]
+    if inp.get("hard"):
+        return "BLOCK", 1.0
+    w = inp.get("weights", {})
+    base = max(inp.get("signals", {}).values(), default=0.0)
+    trust_term = w.get("run", 0.3) * (1 - inp.get("trust_run", 1.0))
+    trust_term += min(w.get("agent_cap", 0.15), w.get("agent", 0.2) * (1 - inp.get("trust_agent", 1.0)))
+    risk = base + trust_term + inp.get("lease", 0.0)
+    risk = round(min(1.0, max(0.0, risk)), 4)
+    floor_key = {"MONITOR": "monitor", "STEP_UP": "step_up"}
+    for level in inp.get("floors", {}).values():
+        if level in floor_key:
+            risk = max(risk, th[floor_key[level]])
+    outcome = _outcome(risk, th)
+    if include_post and inp.get("post_flag") and outcome == "ALLOW":
+        outcome = "MONITOR"
+    return outcome, risk
 
-        outcome = BLOCK if risk >= th["block"] else STEP_UP if risk >= th["step_up"] else MONITOR if risk >= th["monitor"] else ALLOW
-        if outcome in (BLOCK, STEP_UP):
-            self._penalise(agent, risk)
-        return self._finish(run, agent, tool, args, outcome, risk, reasons, rules)
 
-    def on_error(self, tool) -> str:
-        """Fail-closed for risky tools, fail-open (monitored) for read-only public ones."""
-        t = self.policy.get().get("tools", {}).get(tool, {})
-        risky = t.get("egress") or t.get("high_risk") or t.get("resource_class", "Internal") in ("Confidential", "Restricted")
-        return BLOCK if risky or t.get("fail", "closed") == "closed" else MONITOR
+def factors(inp: dict) -> list[str]:
+    out = [f"hard:{h}" for h in inp.get("hard", [])]
+    out += [f"floor:{k}" for k in inp.get("floors", {})]
+    out += [f"signal:{k}" for k, v in sorted(inp.get("signals", {}).items(), key=lambda kv: -kv[1]) if v > 0]
+    if inp.get("lease", 0) > 0:
+        out.append("lease")
+    if inp.get("trust_run", 1.0) < 1.0:
+        out.append("trust_run")
+    if inp.get("trust_agent", 1.0) < 1.0:
+        out.append("trust_agent")
+    return out
 
-    def _penalise(self, agent, risk):
-        self.trust[agent] = max(0.0, self.trust.get(agent, 1.0) - 0.15 * risk)
 
-    def recover(self, agent):                       # call periodically; slow recovery
-        self.trust[agent] = min(1.0, self.trust.get(agent, 1.0) + 0.02)
+def without(inp: dict, factor: str) -> dict:
+    new = json.loads(json.dumps(inp))
+    kind, _, name = factor.partition(":")
+    if kind == "hard":
+        new["hard"] = [h for h in new["hard"] if h != name]
+    elif kind == "floor":
+        new["floors"].pop(name, None)
+    elif kind == "signal":
+        new["signals"].pop(name, None)
+    elif factor == "lease":
+        new["lease"] = 0.0
+    elif factor == "trust_run":
+        new["trust_run"] = 1.0
+    elif factor == "trust_agent":
+        new["trust_agent"] = 1.0
+    return new
 
-    def _finish(self, run, agent, tool, args, outcome, risk, reasons, rules):
-        d = Decision(outcome, risk, reasons, rules, explain(outcome, agent, tool, reasons, rules, risk))
-        self._log({"kind": "decision", "run": run, "agent": agent, "tool": tool, "outcome": outcome,
-                   "risk": round(risk, 3), "reasons": reasons, "rules": rules, "explanation": d.explanation,
-                   "policy": self.policy.version, "trust": round(self.trust.get(agent, 1.0), 3)})
-        return d
 
-    def _log(self, ev):
-        if self.audit:
-            self.audit.append(ev)
+def counterfactuals(inp: dict) -> dict:
+    """Which single factors flip the outcome, and a small set that would make the call ALLOW."""
+    current, _ = evaluate(inp, include_post=False)
+    singles = []
+    for f in factors(inp):
+        outcome, _ = evaluate(without(inp, f), include_post=False)
+        if ORDER[outcome] < ORDER[current]:
+            singles.append({"factor": f, "outcome": outcome})
+    to_allow: list[str] = []
+    probe = inp
+    if current != "ALLOW":
+        for f in factors(inp):
+            probe = without(probe, f)
+            to_allow.append(f)
+            if evaluate(probe, include_post=False)[0] == "ALLOW":
+                break
+    return {"from": current, "singles": singles, "to_allow": to_allow if current != "ALLOW" else []}

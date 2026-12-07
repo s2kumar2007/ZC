@@ -1,25 +1,169 @@
-import argparse, json, sys
-from .audit import load_or_create_key, pub_bytes, verify
+"""dwarpal command line.
 
-def main(argv=None):
-    p = argparse.ArgumentParser("dwarpal")
+  dwarpal serve                         run the broker (configuration from environment variables)
+  dwarpal verify LOG [--replay]         verify the audit log; exit 0 if intact, 1 otherwise
+  dwarpal export LOG [--format ocsf]    SIEM export (OCSF API Activity or ECS), NDJSON or a JSON array
+  dwarpal view LOG [--run ID]           human-readable view
+  dwarpal explain LOG SEQ               the full explanation of one decision
+  dwarpal policy check [FILE]           validate a policy file without loading it into a broker
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+
+
+def _verify(a) -> int:
+    from .audit import read_pubkeys, verify
+
+    keys = read_pubkeys(a.log, a.pub, a.pub_hex)
+    ok, problems, stats = verify(a.log, keys, replay=a.replay, require_head=not a.no_head)
+    if a.json:
+        print(json.dumps({"ok": ok, "problems": problems, "stats": stats}, indent=2))
+    else:
+        print(f"{'AUDIT OK' if ok else 'AUDIT TAMPERED'}: {stats['records']} records, decisions {stats['decisions']}")
+        if a.replay:
+            print(f"replayed {stats['replayed']} decisions, {stats['mismatches']} mismatches")
+        if problems:
+            print(f"first problem: {problems[0]}")
+            for p in problems[1:20]:
+                print(f"  also: {p}")
+            if len(problems) > 20:
+                print(f"  ... {len(problems) - 20} more")
+    return 0 if ok else 1
+
+
+def _export(a) -> int:
+    from .audit import iter_records, to_ecs, to_ocsf
+
+    conv = to_ocsf if a.format == "ocsf" else to_ecs
+    rows = (conv(r) for r in iter_records(a.log) if a.all or r.get("kind", "tool_call") == "tool_call")
+    out = open(a.out, "w", encoding="utf-8") if a.out else sys.stdout
+    try:
+        if a.array:
+            json.dump(list(rows), out, indent=1, ensure_ascii=False)
+            out.write("\n")
+        else:
+            for row in rows:
+                out.write(json.dumps(row, ensure_ascii=False) + "\n")
+    finally:
+        if a.out:
+            out.close()
+    return 0
+
+
+def _view(a) -> int:
+    from .audit import iter_records, view_line
+
+    records = [r for r in iter_records(a.log) if not a.run or str(r.get("run_id", "")).startswith(a.run)]
+    if a.decision:
+        records = [r for r in records if r.get("decision") == a.decision]
+    if a.tail:
+        records = records[-a.tail :]
+    print(f"{'seq':>5} {'time':12} {'run':8} {'agent':9} {'tool':22} {'decision':8} reason")
+    for r in records:
+        print(view_line(r, a.width))
+    return 0
+
+
+def _explain(a) -> int:
+    from .audit import iter_records
+    from .engine import counterfactuals, evaluate
+
+    for r in iter_records(a.log):
+        if r.get("seq") == a.seq:
+            print(f"seq {r['seq']}  {r.get('ts')}  run {r.get('run_id')}")
+            print(f"{r.get('agent')} -> {r.get('tool')}  resource {r.get('resource')} ({r.get('classification')})")
+            print(f"decision {r.get('decision')}  risk {r.get('risk_score')}  trust {r.get('trust_score')}")
+            print(f"\n{r.get('reason')}\n")
+            print(f"remediation: {r.get('remediation')}")
+            print(f"policy ids:  {', '.join(r.get('policy_ids') or [])}")
+            print(f"taxonomy:    {'; '.join(r.get('taxonomy') or [])}")
+            print(f"signals:     {json.dumps(r.get('signals'))}")
+            if isinstance(r.get("engine"), dict):
+                outcome, risk = evaluate(r["engine"])
+                print(f"replay:      engine computes {outcome} (risk {risk:.2f})")
+                print(f"counterfactual analysis: {json.dumps(counterfactuals(r['engine']))}")
+            return 0
+    print(f"no record with seq {a.seq}", file=sys.stderr)
+    return 1
+
+
+def _policy_check(a) -> int:
+    import yaml
+
+    from .config import Settings
+    from .policy import PolicyError, validate
+
+    path = a.file or Settings().policy_path
+    try:
+        with open(path, "rb") as f:
+            pol = validate(yaml.safe_load(f) or {})
+    except (OSError, yaml.YAMLError, PolicyError) as e:
+        print(f"POLICY INVALID: {path}: {e}")
+        return 1
+    print(f"POLICY OK: {path}: {len(pol['agents'])} agents, {len(pol['rules'])} rules, thresholds {pol['thresholds']}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser("dwarpal", description="Dwarpal zero-trust broker for AI agent tool calls")
     sub = p.add_subparsers(dest="cmd", required=True)
-    v = sub.add_parser("verify", help="verify audit log integrity")
-    v.add_argument("--log", default="audit/audit.jsonl")
-    v.add_argument("--key", default="audit/audit.key", help="private key (public part is derived) ")
-    v.add_argument("--pub-hex", help="verify with a public key given as hex instead")
-    d = sub.add_parser("demo", help="run the offline demo of all four outcomes")
+
+    sub.add_parser("serve", help="run the broker")
+
+    v = sub.add_parser("verify", help="verify an audit log")
+    v.add_argument("log")
+    v.add_argument("--replay", action="store_true", help="also re-run the engine on every recorded decision")
+    v.add_argument("--pub", help="public key file (default: <log>.pub)")
+    v.add_argument("--pub-hex", action="append", help="pin a public key (hex); ignores the .pub sidecar")
+    v.add_argument("--no-head", action="store_true", help="do not require the signed head file")
+    v.add_argument("--json", action="store_true")
+
+    e = sub.add_parser("export", help="export the audit log for a SIEM")
+    e.add_argument("log")
+    e.add_argument("--format", choices=["ocsf", "ecs"], default="ocsf")
+    e.add_argument("--array", action="store_true", help="one JSON array instead of NDJSON")
+    e.add_argument("--all", action="store_true", help="include policy and startup records")
+    e.add_argument("--out")
+
+    w = sub.add_parser("view", help="human-readable audit view")
+    w.add_argument("log")
+    w.add_argument("--run")
+    w.add_argument("--decision", choices=["ALLOW", "MONITOR", "STEP_UP", "BLOCK"])
+    w.add_argument("--tail", type=int)
+    w.add_argument("--width", type=int, default=160)
+
+    x = sub.add_parser("explain", help="explain one decision")
+    x.add_argument("log")
+    x.add_argument("seq", type=int)
+
+    pc = sub.add_parser("policy", help="policy tools")
+    pcs = pc.add_subparsers(dest="pcmd", required=True)
+    chk = pcs.add_parser("check")
+    chk.add_argument("file", nargs="?")
+
     a = p.parse_args(argv)
+    if a.cmd == "serve":
+        from .server import serve
+
+        asyncio.run(serve())
+        return 0
     if a.cmd == "verify":
-        pub = bytes.fromhex(a.pub_hex) if a.pub_hex else pub_bytes(load_or_create_key(a.key))
-        ok, errs = verify(a.log, pub)
-        print("AUDIT: OK" if ok else "AUDIT: TAMPERED")
-        for e in errs:
-            print(" -", e)
-        return 0 if ok else 1
-    if a.cmd == "demo":
-        from scripts_demo import run
-        return run()
+        return _verify(a)
+    if a.cmd == "export":
+        return _export(a)
+    if a.cmd == "view":
+        return _view(a)
+    if a.cmd == "explain":
+        return _explain(a)
+    if a.cmd == "policy":
+        return _policy_check(a)
+    return 2
+
 
 if __name__ == "__main__":
     sys.exit(main())
