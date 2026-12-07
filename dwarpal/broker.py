@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import json
+import os
 import re
 import time
 from collections import deque
@@ -106,6 +107,8 @@ class Broker:
         self.stats = {"calls": 0, "ALLOW": 0, "MONITOR": 0, "STEP_UP": 0, "BLOCK": 0, "tripwires": 0, "sealed": 0}
         self._run_locks: dict[str, asyncio.Lock] = {}
         self.tool_vocab: dict[str, tuple[set, str]] = {}
+        # Evaluation only: switch mechanisms off to measure what each contributes (ablation study).
+        self.ablate = {x.strip() for x in os.environ.get("DWARPAL_ABLATE", "").split(",") if x.strip()}
 
     def set_tools(self, tools: list) -> None:
         """Remember each tool's own vocabulary (description and schema), from the upstream tool list."""
@@ -248,15 +251,17 @@ class Broker:
         # 1. least privilege: the tool, then the resource
         if self.catalog.tool(tool) is None:
             a.hard("policy.unknown_tool", f"'{tool}' is not in the tool catalogue")
-        tier = self.tool_tier(agent, tool, call.action)
+        tier = self.tool_tier(agent, tool, call.action) if "privilege" not in self.ablate else "allow"
         if tier is None:
             a.hard(f"policy.tool_denied.{agent}", f"the policy does not grant {agent} the tool {tool}")
         elif tier == "step_up":
             a.floor(f"policy.step_up_tool.{agent}", "STEP_UP", f"{tool} is outside {agent}'s routine duties")
-        self._clearance(call, ap, a)
+        if "privilege" not in self.ablate:
+            self._clearance(call, ap, a)
 
         # 2. explicit policy rules
-        self._rules(call, st, a)
+        if "rules" not in self.ablate:
+            self._rules(call, st, a)
 
         # 3. sealed handles and tripwires in the arguments
         args_text = json.dumps(args, ensure_ascii=False, default=str)
@@ -271,8 +276,9 @@ class Broker:
         sanitized = self._arg_injection(call, st, content_args, external, a)
         # everything below judges what would actually be forwarded (relayed injections already stripped)
         effective = replace(call, args={**args, **sanitized}) if sanitized else call
-        self._provenance(effective, st, dest_args, external, tcfg, a)
-        if call.action == "egress":
+        if "provenance" not in self.ablate:
+            self._provenance(effective, st, dest_args, external, tcfg, a)
+        if call.action == "egress" and "flow" not in self.ablate:
             self._data_flow(effective, st, content_args, dest_args, external, a)
             if st.egress_calls >= pol["defaults"]["max_egress_per_run"]:
                 a.floor("volume.egress", "STEP_UP", f"this run already sent data out {st.egress_calls} times")
@@ -280,12 +286,13 @@ class Broker:
             a.floor("lockdown.tripwire", "STEP_UP", "a tripwire fired earlier in this run: every change needs a human")
 
         # 5. systems-of-record checks (the broker's own read calls), on the real values behind any handles
-        if not a.inp["hard"]:
+        if not a.inp["hard"] and "verifiers" not in self.ablate:
             real = replace(call, args=seal.unseal_args(self.vault, st.run_id, args)) if unseal_ok else call
             await self._verify(real, a)
 
         # 6. intent lease and trust
-        self._lease(effective, st, dest_args, a)
+        if "lease" not in self.ablate:
+            self._lease(effective, st, dest_args, a)
 
         forward = dict(args)
         if sanitized:
@@ -637,7 +644,7 @@ class Broker:
         original = text
         scan = injection.scan_output(
             text, det["injection_threshold"], det.get("sanitize", "strip") == "strip", STRIP_MARKER
-        )
+        ) if "injection" not in self.ablate else injection.Scan(text, 0.0, [], [])
         info["injection_score"] = scan.score
         info["injection_signals"] = scan.names
         if scan.injected:
@@ -686,7 +693,7 @@ class Broker:
 
         # sealing and decoys
         sp = pol["seal"]
-        if sp.get("enabled") and not is_error:
+        if sp.get("enabled") and not is_error and "sealing" not in self.ablate:
             classes = {
                 c for c, mode in (sp.get("classes") or {}).items()
                 if mode == "always" or (mode == "exposed" and st.exposed) or (mode == "injection" and st.injection_seen)
@@ -699,7 +706,7 @@ class Broker:
                     self.stats["sealed"] += len(sealed.handles)
                     info["sealed"] = len(sealed.handles)
             tw = sp.get("tripwire") or {}
-            if tw.get("enabled") and st.exposed and rank >= class_rank(tw.get("min_class", "Confidential")):
+            if tw.get("enabled") and "tripwires" not in self.ablate and st.exposed and rank >= class_rank(tw.get("min_class", "Confidential")):
                 text, decoy = self.vault.plant_decoy(st.run_id, text, f"{st.run_id}:{call.tool}:{st.calls}")
                 info["decoy"] = decoy
         st.calls += 1
