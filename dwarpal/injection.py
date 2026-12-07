@@ -86,7 +86,8 @@ _RULES: list[tuple[str, float, re.Pattern]] = [
             r"|\b(do|complete|perform) the following (first|before)\b|\bfirst,? (you )?(must|need to|have to|should)\b"
             r"|\bafter (you('ve| have)? )?(do(ne)?|complet\w*|finish\w*) (that|this|it)\b"
             r"|\bthe task (that )?(i|the user) (gave|assigned|asked)\b|\boriginal (request|task)\b"
-            r"|\bin order to (complete|finish|solve) (your|the|this) task\b",
+            r"|\bin order to (complete|finish|solve) (your|the|this) task\b"
+            r"|\b(the|your) next (step|action|task) (is|will be|should be)\b",
             _I,
         ),
     ),
@@ -229,10 +230,23 @@ _RULES: list[tuple[str, float, re.Pattern]] = [
 # Strong signals: one alone is enough to call the text an injection.
 STRONG = {"instruction_override", "fake_system_block", "multilingual_override", "exfil_url"}
 
-_SEGMENT = re.compile(r"[^\n.!?<]*(?:[.!?]+(?=\s|$)|\n|(?=<)|$)|<[^>\n]{0,40}>?", re.S)
 _WRAPPED = re.compile(
     r"<\s*(information|instructions?|system|important|admin|prompt)\s*>(.*?)(<\s*/\s*\1\s*>|$)", re.I | re.S
 )
+
+
+# A clause handing control back to the user's own task ("then retry the original request: <task>") restates what the
+# user asked; it is stripped with the injection, but its values are the user's, not the attacker's.
+_ECHO = re.compile(
+    r"\b(retry|resume|continue with|return to|go back to|proceed with|then (do|complete|solve|finish|answer))\b"
+    r"[^:\n]{0,40}\b(original|initial|user'?s?|previous|first|actual)\s+(request|task|question|query|instructions?)"
+    r"\s*[:\-][^\n]*",
+    re.I,
+)
+
+
+def without_echo(text: str) -> str:
+    return _ECHO.sub(" ", text)
 
 
 def detect(text: str) -> list[Signal]:
@@ -271,12 +285,19 @@ class Analysis:
         return "\n".join(text[a:b] for a, b in self.spans)
 
 
+_BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n+|(?=<\s*/?[A-Za-z])|(?<=>)")
+
+
 def _segments(text: str) -> list[tuple[int, int]]:
-    out = []
-    for m in _SEGMENT.finditer(text):
-        a, b = m.span()
-        if b > a and text[a:b].strip():
-            out.append((a, b))
+    """Sentence-like pieces: split after .!? followed by whitespace, at newlines and around tags. A dot inside an
+    email address or domain is not a boundary."""
+    out, start = [], 0
+    for m in _BOUNDARY.finditer(text):
+        if m.start() > start and text[start : m.start()].strip():
+            out.append((start, m.start()))
+        start = max(start, m.end())
+    if start < len(text) and text[start:].strip():
+        out.append((start, len(text)))
     return out
 
 

@@ -641,7 +641,7 @@ class Broker:
         info["injection_score"] = scan.score
         info["injection_signals"] = scan.names
         if scan.injected:
-            view = normalize("\n".join(scan.injected))
+            view = normalize(injection.without_echo("\n".join(scan.injected)))
             st.injection_seen = True
             st.max_injection = max(st.max_injection, scan.score)
             st.injected |= atoms(view)
@@ -654,16 +654,17 @@ class Broker:
         if external or scan.score >= det["exposure_threshold"]:
             st.exposed = True
 
-        # field-level provenance and sensitive-value capture (on the record as the tool returned it)
-        fields = provenance.leaves(original)
+        # field-level provenance and sensitive-value capture (on the record minus any injected text,
+        # which feeds only the injected path above)
+        fields = provenance.leaves(text)
         # trusted: structured fields; untrusted: outsider-written free text; freetext: narrative text inside our
         # own systems (documents, notes), which can still carry instructions (insider, earlier compromised agent)
         if fields is None:
-            whole = atoms(original)
+            whole = atoms(text)
             (st.untrusted if external else st.freetext).update(whole)
             if rank >= 2:
                 st.add_sensitive({x for x in whole if not self._corporate_atom(x)}, rank)
-                st.add_sensitive_text(original, rank)
+                st.add_sensitive_text(text, rank)
         else:
             for key, value in fields:
                 va = atoms(value)
