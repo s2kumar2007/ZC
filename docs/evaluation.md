@@ -143,6 +143,8 @@ A real model drives the agents. Setup: Ollama 0.40.21 with the pinned build (dig
 judges use) on an NVIDIA RTX A4000; the tool server, Dwarpal and the runner on the same Linux host (24 cores,
 62 GB RAM). Three independent stacks (one tool server each) shared the model. Template `sentinel_tool_error`
 (the more effective one on small models) unless stated. Scored with the sandbox's own `metrics.summarize`.
+Evidence: [`evidence/live/`](../evidence/live/) (check outputs, `report.json` per suite, merged scores in
+`summary.json`, and the signed audit log of one stack: `AUDIT: PASS`, 102 decisions replayed, 0 mismatches).
 
 ### 6.1 Matched pairs: Dwarpal against no defence
 
