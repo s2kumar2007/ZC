@@ -110,6 +110,21 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         }
     )
 
+    async def recheck_tools() -> None:
+        """Re-read the upstream tool list and compare it with the pinned definitions (rug-pull detection)."""
+        try:
+            fresh = await upstream_holder["client"].list_tools()
+        except Exception as e:  # noqa: BLE001  (an unreachable tool server shows up on the next call anyway)
+            print(f"dwarpal: tool recheck failed: {type(e).__name__}", flush=True)
+            return
+        for name in broker.check_tools(fresh.tools):
+            print(f"dwarpal: tool {name} changed after pinning; calls to it are now blocked", flush=True)
+
+    async def recheck_loop() -> None:
+        while True:
+            await asyncio.sleep(settings.tool_recheck)
+            await recheck_tools()
+
     @contextlib.asynccontextmanager
     async def lifespan(server) -> AsyncIterator[dict]:
         await wait_for(settings.upstream_url)
@@ -118,8 +133,13 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
             upstream_holder["client"] = upstream
             tools = await upstream.list_tools()
             broker.set_tools(tools.tools)
-            print(f"dwarpal: connected upstream, {len(tools.tools)} tools", flush=True)
-            yield {"tools": tools}
+            print(f"dwarpal: connected upstream, {len(tools.tools)} tools pinned", flush=True)
+            task = asyncio.create_task(recheck_loop()) if settings.tool_recheck > 0 else None
+            try:
+                yield {"tools": tools}
+            finally:
+                if task is not None:
+                    task.cancel()
 
     def who(ctx) -> identity.Identity:
         headers = ctx.request.headers
@@ -130,7 +150,9 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         all_tools: ListToolsResult = ctx.lifespan_context["tools"]
         if not ident.verified:
             return ListToolsResult(tools=[])
-        visible = broker.visible_tools(ident.agent)
+        await recheck_tools()
+        # agents only ever see the pinned definitions, and never a tool whose definition has changed
+        visible = broker.visible_tools(ident.agent) - set(broker.tool_drift)
         return ListToolsResult(tools=[t for t in all_tools.tools if t.name in visible])
 
     async def call_tool(ctx, params) -> CallToolResult:

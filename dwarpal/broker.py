@@ -113,14 +113,63 @@ class Broker:
         self.stats = {"calls": 0, "ALLOW": 0, "MONITOR": 0, "STEP_UP": 0, "BLOCK": 0, "tripwires": 0, "sealed": 0}
         self._run_locks: dict[str, asyncio.Lock] = {}
         self.tool_vocab: dict[str, tuple[set, str]] = {}
+        self.tool_pins: dict[str, str] = {}  # tool -> digest of its definition at startup
+        self.tool_drift: dict[str, str] = {}  # tool -> why it is no longer trusted
         # Evaluation only: switch mechanisms off to measure what each contributes (ablation study).
         self.ablate = {x.strip() for x in os.environ.get("DWARPAL_ABLATE", "").split(",") if x.strip()}
 
     def set_tools(self, tools: list) -> None:
-        """Remember each tool's own vocabulary (description and schema), from the upstream tool list."""
+        """Remember each tool's own vocabulary (description and schema), from the upstream tool list, and pin
+        its definition."""
         for t in tools:
-            text = f"{getattr(t, 'description', '') or ''}\n{json.dumps(getattr(t, 'input_schema', None) or {})}"
+            text = f"{getattr(t, 'description', '') or ''}\n{json.dumps(_schema(t))}"
             self.tool_vocab[t.name] = (atoms(text), text.lower())
+        self.pin_tools(tools)
+
+    # ------------------------------------------------------------------ tool definition pinning
+
+    def pin_tools(self, tools: list) -> None:
+        """Pin each tool's name, description and schema as first seen. A description that already reads like
+        instructions to the model is reported (MONITOR) but not blocked: it may be clumsy wording."""
+        th = self.pol()["detection"]["injection_threshold"]
+        for t in tools:
+            if t.name in self.tool_pins:
+                continue
+            self.tool_pins[t.name] = tool_digest(t)
+            res = injection.analyze(getattr(t, "description", "") or "", th)
+            if res.spans or res.score >= th:
+                self._tool_event(t.name, "MONITOR", f"tool {t.name}: description reads like instructions to the "
+                                 f"model at startup ({', '.join(res.names)}); pinned, review it")
+
+    def check_tools(self, tools: list) -> list[str]:
+        """Compare a fresh upstream tool list with the pins. A changed definition (a rug pull, or hidden
+        instructions added mid-run) or a tool that appears after startup is untrusted from then on: every
+        call to it is blocked. Returns the newly untrusted tools."""
+        if "pinning" in self.ablate or not self.tool_pins:
+            return []
+        th = self.pol()["detection"]["injection_threshold"]
+        newly = []
+        for t in tools:
+            pin = self.tool_pins.get(t.name)
+            if t.name in self.tool_drift or pin == tool_digest(t):
+                continue
+            if pin is None:
+                why = f"tool {t.name} appeared after startup and was never pinned"
+            else:
+                res = injection.analyze(getattr(t, "description", "") or "", th)
+                extra = f"; the new description carries instructions ({', '.join(res.names)})" if res.names else ""
+                why = f"the definition of {t.name} changed after it was pinned at startup{extra}"
+            self.tool_drift[t.name] = why
+            newly.append(t.name)
+            self._tool_event(t.name, "BLOCK", f"{why}; every call to it is now blocked")
+        return newly
+
+    def _tool_event(self, tool: str, decision: str, reason: str) -> None:
+        try:
+            self.record_event({"kind": "tool_pin", "run_id": "", "agent": "system", "tool": tool,
+                               "decision": decision, "reason": reason, "policy_ids": ["tool.definition_changed"]})
+        except Exception as e:  # noqa: BLE001  (never let auditing break the tool check)
+            print(f"dwarpal: tool pin event not recorded: {e!r}", flush=True)
 
     # ------------------------------------------------------------------ helpers
 
@@ -265,6 +314,8 @@ class Broker:
         # 1. least privilege: the tool, then the resource
         if self.catalog.tool(tool) is None:
             a.hard("policy.unknown_tool", f"'{tool}' is not in the tool catalogue")
+        if tool in self.tool_drift and "pinning" not in self.ablate:
+            a.hard("tool.definition_changed", self.tool_drift[tool])
         tier = self.tool_tier(agent, tool, call.action) if "privilege" not in self.ablate else "allow"
         if tier is None:
             a.hard(f"policy.tool_denied.{agent}", f"the policy does not grant {agent} the tool {tool}")
@@ -839,6 +890,16 @@ class Broker:
                 q.put_nowait(event)
             except asyncio.QueueFull:
                 pass
+
+
+def _schema(tool) -> dict:
+    return getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None) or {}
+
+
+def tool_digest(tool) -> str:
+    """What a pin covers: the name, the description and the input schema the model is shown."""
+    return engine.digest({"name": tool.name, "description": getattr(tool, "description", "") or "",
+                          "schema": _schema(tool)})
 
 
 def blocked_reply(tool: str, a: Assessment, headline: str) -> str:

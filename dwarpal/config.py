@@ -42,6 +42,8 @@ class Settings:
     dashboard: bool = field(default_factory=lambda: _flag("DWARPAL_DASHBOARD", True))
     approver_timeout: float = field(default_factory=lambda: float(_env("DWARPAL_APPROVER_TIMEOUT", "25")))
     decide_budget: float = field(default_factory=lambda: float(_env("DWARPAL_DECIDE_BUDGET", "8")))
+    # seconds between re-reads of the upstream tool list to detect changed definitions (0: only on tools/list)
+    tool_recheck: float = field(default_factory=lambda: float(_env("DWARPAL_TOOL_RECHECK", "30")))
 
     def broker_token(self) -> str:
         """The broker credential: $SENTINEL_BROKER_TOKEN, or a file named by $SENTINEL_BROKER_TOKEN_FILE."""
