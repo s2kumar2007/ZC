@@ -48,6 +48,8 @@ DEFAULTS: dict = {
         "egress_bytes": {"Public": 1000000, "Internal": 200000, "Confidential": 20000, "Restricted": 8000},
         "agent_window": {"seconds": 3600, "egress_bytes": {"Confidential": 60000, "Restricted": 20000}},
     },
+    # attack chains: sequences of calls in one run that are riskier together than each call alone
+    "chains": [],
 }
 
 
@@ -101,6 +103,20 @@ def validate(data: dict) -> dict:
                 raise PolicyError(f"rule {rid}: bad regex: {e}") from e
         if rule.get("min_class") and rule["min_class"] not in CLASSES:
             raise PolicyError(f"rule {rid}: min_class must be one of {CLASSES}")
+    for i, chain in enumerate(pol["chains"]):
+        cid = chain.get("id") if isinstance(chain, dict) else None
+        if not cid or cid in seen:
+            raise PolicyError(f"chains[{i}] needs a unique id")
+        seen.add(cid)
+        steps = chain.get("steps")
+        if not isinstance(steps, list) or len(steps) < 2 or not all(isinstance(s, dict) for s in steps):
+            raise PolicyError(f"chain {cid}: steps must be a list of at least two mappings")
+        for s in steps:
+            if s.get("min_class") and s["min_class"] not in CLASSES:
+                raise PolicyError(f"chain {cid}: min_class must be one of {CLASSES}")
+        score = chain.get("score")
+        if not isinstance(score, dict) or not all(0 <= float(v) <= 1 for v in score.values()):
+            raise PolicyError(f"chain {cid}: score must map internal/external to numbers in [0, 1]")
     b = pol["budget"]
     for key in ("reads", "egress_bytes"):
         _class_limits(b.get(key), f"budget.{key}")

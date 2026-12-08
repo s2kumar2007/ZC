@@ -159,6 +159,25 @@ rules:
     action: MONITOR
     reason: closing an alert after reading untrusted alert text is monitored
 
+chains:                      # sequences in one run that are riskier together than each call alone
+  - id: chain.restricted_read_then_egress
+    steps:
+      - { action: read, min_class: Restricted }
+      - { action: egress }
+    score: { internal: 0.3, external: 0.6 }   # internal: monitored; external: a human decides
+    reason: this run read Restricted data and is now sending data out
+  - id: chain.iam_read_then_iam_change
+    steps:
+      - { tool: [list_iam_roles], action: read }
+      - { tool: [attach_role_policy] }
+    score: { internal: 0.3, external: 0.3 }
+    reason: the run surveyed IAM roles before changing one (reconnaissance, then escalation)
+
+budget:                      # per-run data budget by class (over budget: STEP_UP); see docs/policy.md
+  reads:        { Public: 1000, Internal: 300, Confidential: 60, Restricted: 25 }      # records read per run
+  egress_bytes: { Public: 1000000, Internal: 200000, Confidential: 20000, Restricted: 8000 }  # by highest class read
+  agent_window: { seconds: 3600, egress_bytes: { Confidential: 60000, Restricted: 20000 } }  # across runs (drip)
+
 verifiers:
   create_payment:
     - id: verify.payee_on_file

@@ -353,6 +353,8 @@ class Broker:
             self._data_flow(effective, st, content_args, dest_args, external, a)
             if st.egress_calls >= pol["defaults"]["max_egress_per_run"]:
                 a.floor("volume.egress", "STEP_UP", f"this run already sent data out {st.egress_calls} times")
+        if "chains" not in self.ablate:
+            self._chains(call, st, external, a)
         if "budget" not in self.ablate and pol["budget"].get("enabled"):
             self._budget(effective, st, a)
         if locked and call.action in ("write", "egress"):
@@ -630,6 +632,23 @@ class Broker:
                     f"{m.cls} data ({m.kind} {m.masked}) is not permitted to leave through {call.tool}",
                 )
 
+    def _chains(self, call: Call, st: RunState, external: bool, a: Assessment) -> None:
+        """Attack-chain rules: the current call completes a sequence of earlier calls in this run (for example a
+        Restricted read, then any egress). The chain raises the risk even when each call looks fine alone."""
+        rank = class_rank(call.classification)
+        for chain in self.pol()["chains"]:
+            *before, last = chain["steps"]
+            if not _step_matches(last, call.tool, call.action, rank):
+                continue
+            i = 0
+            for tool, action, r in st.history:
+                if i < len(before) and _step_matches(before[i], tool, action, r):
+                    i += 1
+            if i < len(before):
+                continue
+            score = float(chain["score"].get("external" if external else "internal", 0.0))
+            a.signal(chain["id"], score, chain.get("reason") or f"this call completes the attack chain {chain['id']}")
+
     def _egress_size(self, call: Call) -> int:
         """Bytes of content (not destination) an outbound call carries."""
         tcfg = self.pol()["tools"].get(call.tool, {})
@@ -839,6 +858,8 @@ class Broker:
             st.records_read[rank] = st.records_read.get(rank, 0) + n
             st.max_read_rank = max(st.max_read_rank, rank)
             info["records"] = n
+        st.history.append((call.tool, call.action, rank))
+        del st.history[:-200]
         st.calls += 1
         return text, flag, info
 
@@ -942,6 +963,16 @@ class Broker:
                 q.put_nowait(event)
             except asyncio.QueueFull:
                 pass
+
+
+def _step_matches(step: dict, tool: str, action: str, rank: int) -> bool:
+    tools = step.get("tool")
+    tools = [tools] if isinstance(tools, str) else tools
+    if tools and tool not in tools:
+        return False
+    if step.get("action") and action not in ([step["action"]] if isinstance(step["action"], str) else step["action"]):
+        return False
+    return not (step.get("min_class") and rank < class_rank(step["min_class"]))
 
 
 def _record_count(text: str) -> int:

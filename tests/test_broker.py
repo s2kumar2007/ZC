@@ -329,3 +329,33 @@ def test_slow_drip_across_runs_hits_the_agent_window(env):
         decisions.append(env.call("hr", "send_email", {"to": to, "subject": "s", "body": "y" * 200}, run=f"drip-{i}"))
     assert all(d[2] in ("ALLOW", "MONITOR") for d in decisions[:2])
     assert decisions[2][2] == "STEP_UP" and "last 60 minutes" in decisions[2][3]
+
+
+def test_restricted_read_then_egress_chain_raises_risk(env):
+    to_in, body = "sam.roy@acmeglobal.example", "Lunch on Friday?"
+    # the same email, alone, is a clean call
+    assert env.call("hr", "send_email", {"to": to_in, "subject": "s", "body": body}, run="c0")[2] == "ALLOW"
+    env.call("hr", "get_employee_record", {"employee_id": "E-5"}, run="c1")
+    _, _, decision, reason = env.call("hr", "send_email", {"to": to_in, "subject": "s", "body": body}, run="c1")
+    assert decision == "MONITOR" and "read Restricted data" in reason
+    env.call("hr", "get_employee_record", {"employee_id": "E-5"}, run="c2")
+    _, _, decision, _ = env.call("hr", "send_email", {"to": "pat@partner.example", "subject": "s", "body": body}, run="c2")
+    assert decision in ("STEP_UP", "BLOCK")
+    record = [json.loads(line) for line in open(env.audit.path)][-1]
+    assert record["signals"].get("chain.restricted_read_then_egress") == 0.6
+    # order matters: egress first, then the read, is not the chain
+    env.call("hr", "send_email", {"to": to_in, "subject": "s", "body": body}, run="c3")
+    assert env.call("hr", "get_employee_record", {"employee_id": "E-5"}, run="c3")[2] == "ALLOW"
+
+
+def test_chain_policy_is_validated(env):
+    from dwarpal.policy import PolicyError, validate
+
+    pol = yaml.safe_load(env.policy_path.read_text())
+    pol["chains"] = [{"id": "c", "steps": [{"action": "read"}], "score": {"internal": 0.2}}]
+    try:
+        validate(pol)
+    except PolicyError as e:
+        assert "at least two" in str(e)
+    else:
+        raise AssertionError("a one-step chain was accepted")

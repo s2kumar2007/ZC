@@ -37,6 +37,9 @@ TAXONOMY = {
     "lockdown": ["OWASP-AGENTIC-T13 Rogue Agents"],
     "error": ["OWASP-LLM10 Unbounded Consumption"],
     "tool": ["OWASP-AGENTIC-T2 Tool Misuse", "OWASP-LLM03 Supply Chain", "MCP tool poisoning / rug pull"],
+    "chain": ["OWASP-AGENTIC-T2 Tool Misuse", "OWASP-LLM02 Sensitive Information Disclosure", "ATLAS AML.T0057"],
+    "budget": ["OWASP-LLM10 Unbounded Consumption", "OWASP-LLM02 Sensitive Information Disclosure"],
+    "delegation": ["OWASP-AGENTIC-T3 Privilege Compromise", "Confused deputy"],
     "approval": ["OWASP-AGENTIC-T10 Overwhelming Human in the Loop", "OWASP-LLM06 Excessive Agency"],
 }
 
@@ -60,6 +63,10 @@ CLAUSE_PREFIX = {
     "seal.sink_step_up": "the sealed value went to a tool that may receive it without approval",
     "policy.unknown_tool": "the tool were listed in the catalogue",
     "tool.definition_changed": "the tool's definition still matched the one pinned at startup",
+    "chain.": "the run had not earlier done the first steps of this attack chain",
+    "budget.reads": "the run had stayed within its read budget for this data class",
+    "budget.egress": "the run had stayed within its outbound byte budget for the data it holds",
+    "budget.agent_window": "the agent had stayed within its outbound byte budget across recent runs",
     "approval.args_changed": "the forwarded arguments were exactly the ones the human approved",
     "policy.max_class": "the resource were classified within the agent's clearance",
     "policy.restricted_owner": "the agent owned the restricted resource or held an explicit grant",
