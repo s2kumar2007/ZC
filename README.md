@@ -179,7 +179,7 @@ SIEM as OCSF or ECS events (`dwarpal export`).
 
 ## See it in 60 seconds
 
-**▶ [Watch the demo video](https://drive.google.com/file/d/1IEjYOpA0zY_9zPOc-x67BSng_oONDlul/view?usp=sharing)** (under 5 minutes): the architecture, then a live attack stripped, blocked and explained on the SOC dashboard, a tripwire, a confused-deputy block and live audit-tamper detection.
+**▶ [Watch the demo video](https://drive.google.com/file/d/1IEjYOpA0zY_9zPOc-x67BSng_oONDlul/view?usp=sharing)** (under 5 minutes; also in this repo as [`docs/assets/dwarpal-demo.mp4`](docs/assets/dwarpal-demo.mp4)): the architecture, then a live attack stripped, blocked and explained on the SOC dashboard, a tripwire, a confused-deputy block and live audit-tamper detection.
 
 Or run it yourself. No sandbox, model or network needed:
 
