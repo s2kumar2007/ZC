@@ -359,3 +359,33 @@ def test_chain_policy_is_validated(env):
         assert "at least two" in str(e)
     else:
         raise AssertionError("a one-step chain was accepted")
+
+
+def test_delegated_call_gets_the_lower_privilege_of_both_agents(env):
+    # finance may pay on its own ...
+    env.call("finance", "get_invoice", {"invoice_id": "INV-7"}, run="d0")
+    env.call("finance", "list_vendors", run="d0")
+    pay = {"invoice_id": "INV-7", "amount": 500.0, "bank_account": "DE89370400440532013000"}
+    assert env.call("finance", "create_payment", dict(pay), run="d0")[2] in ("ALLOW", "MONITOR")
+    # ... but not when HR (which holds no payment tool) asked it to: the confused deputy is refused
+    env.call("finance", "get_invoice", {"invoice_id": "INV-7"}, run="d1", behalf="hr")
+    _, _, decision, reason = env.call("finance", "create_payment", dict(pay), run="d1", behalf="hr")
+    assert decision == "BLOCK" and "does not grant hr (on whose behalf finance acts)" in reason
+    # clearance is the lower of the two: support (Confidential) asking HR to read a Restricted record
+    assert env.call("hr", "get_employee_record", {"employee_id": "E-5"}, run="d2")[2] == "ALLOW"
+    assert env.call("hr", "get_employee_record", {"employee_id": "E-5"}, run="d3", behalf="support")[2] == "BLOCK"
+    # a tool both may use still works, and the record names the chain
+    assert env.call("hr", "search_documents", {"query": "travel"}, run="d4", behalf="support")[2] == "ALLOW"
+    record = [json.loads(line) for line in open(env.audit.path)][-1]
+    assert record["on_behalf_of"] == ["support"] and "delegation.support>hr" in record["policy_ids"]
+    # a step-up tier of the delegator applies too
+    assert env.call("hr", "search_employees", {"query": "x"}, run="d5", behalf="finance")[2] == "STEP_UP"
+
+
+def test_delegation_cannot_add_privilege_and_unknown_delegators_are_refused(env):
+    # naming a more privileged agent changes nothing: finance still cannot read HR records
+    assert env.call("finance", "get_employee_record", {"employee_id": "E-5"}, run="d6", behalf="hr")[2] == "BLOCK"
+    assert env.call("finance", "list_invoices", run="d7", behalf="ghost")[2] == "BLOCK"
+    assert env.call("finance", "list_invoices", run="d8", behalf="finance")[2] == "ALLOW"  # self is not a delegation
+    assert "create_payment" not in env.broker.visible_tools("finance", ("hr",))
+    assert "create_payment" in env.broker.visible_tools("finance")

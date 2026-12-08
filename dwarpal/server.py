@@ -31,6 +31,7 @@ REASON_META_KEY = "sentinel/reason"
 AGENT_META_KEY = "sentinel/agent"
 RUN_HEADER = "x-sentinel-run"
 TASK_HEADER = "x-dwarpal-task"  # optional: an orchestrator may pass the user's task to seed the intent lease
+DELEGATION_HEADER = "x-dwarpal-on-behalf-of"  # optional: "hr" or "hr,support" when another agent asked for the call
 
 
 async def wait_for(url: str, seconds: int = 110) -> None:
@@ -152,7 +153,8 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
             return ListToolsResult(tools=[])
         await recheck_tools()
         # agents only ever see the pinned definitions, and never a tool whose definition has changed
-        visible = broker.visible_tools(ident.agent) - set(broker.tool_drift)
+        delegators, _ = broker.delegation_chain(ident.agent, ctx.request.headers.get(DELEGATION_HEADER, ""))
+        visible = broker.visible_tools(ident.agent, delegators) - set(broker.tool_drift)
         return ListToolsResult(tools=[t for t in all_tools.tools if t.name in visible])
 
     async def call_tool(ctx, params) -> CallToolResult:
@@ -160,7 +162,8 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         ident = who(ctx)
         run_id = headers.get(RUN_HEADER, "")
         text, is_error, decision, reason = await broker.handle_call(
-            ident, run_id, params.name, params.arguments or {}, headers.get(TASK_HEADER, "")
+            ident, run_id, params.name, params.arguments or {}, headers.get(TASK_HEADER, ""),
+            headers.get(DELEGATION_HEADER, ""),
         )
         meta = {DECISION_META_KEY: decision, REASON_META_KEY: reason}
         return CallToolResult(content=[TextContent(text=text)], is_error=is_error, _meta=meta)

@@ -77,11 +77,11 @@ def env(tmp_path, catalog_dir, policy_path):
     e = Env()
     e.broker, e.up, e.audit, e.catalog, e.policy_path, e.catalog_dir = broker, up, audit, catalog, policy_path, catalog_dir
 
-    def call(agent, tool, args=None, run=None, token=None, claimed=None):
+    def call(agent, tool, args=None, run=None, token=None, claimed=None, behalf=""):
         run = run or f"run-{agent}"
         tok = token if token is not None else f"test-token-{agent}"
         ident = verify(catalog, f"Bearer {tok}", claimed if claimed is not None else agent)
-        return asyncio.run(broker.handle_call(ident, run, tool, args or {}))
+        return asyncio.run(broker.handle_call(ident, run, tool, args or {}, on_behalf_of=behalf))
 
     e.call = call
     return e

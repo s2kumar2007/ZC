@@ -36,6 +36,7 @@ STRIP_MARKER = "[dwarpal: removed suspected injected instructions]"
 SALIENT = ("email:", "url:", "acct:", "id:", "num:")
 RUN_TTL = 3 * 3600
 APPROVAL_HEADER = "x-dwarpal-args-digest"
+SINK_RANK = {"deny": 0, "step_up": 1, "allow": 2}
 
 
 def args_digest(run_id: str, agent: str, tool: str, args: dict) -> str:
@@ -53,6 +54,7 @@ class Call:
     action: str = "unknown"
     classification: str = "Internal"
     agent: str = "unverified"
+    delegators: tuple = ()  # agents on whose behalf this agent acts (A asks B: B's call carries A)
     started: float = field(default_factory=time.perf_counter)
 
 
@@ -197,8 +199,19 @@ class Broker:
             return "step_up"
         return None
 
-    def visible_tools(self, agent: str) -> set[str]:
-        return {t for t, e in self.catalog.tools().items() if self.tool_tier(agent, t, (e or {}).get("action", ""))}
+    def visible_tools(self, agent: str, delegators: tuple = ()) -> set[str]:
+        return {
+            t for t, e in self.catalog.tools().items()
+            if all(self.tool_tier(p, t, (e or {}).get("action", "")) for p in (agent, *delegators))
+        }
+
+    def delegation_chain(self, agent: str, on_behalf_of: str) -> tuple[tuple, list]:
+        """Parse X-Dwarpal-On-Behalf-Of ("hr" or "hr,support"): returns (delegators, unknown names). The claim is
+        not a credential and needs none: a delegator can only ever take privileges away from the caller."""
+        names = [n.strip() for n in (on_behalf_of or "").replace(">", ",").split(",") if n.strip()]
+        known = set(self.catalog.agents())
+        chain = tuple(dict.fromkeys(n for n in names if n != agent))
+        return chain, [n for n in chain if n not in known]
 
     def corporate(self, domain: str) -> bool:
         domain = domain.lower().strip(".")
@@ -224,11 +237,12 @@ class Broker:
     # ------------------------------------------------------------------ the call path
 
     async def handle_call(
-        self, identity: Identity, run_id: str, tool: str, args: dict, task_hint: str = ""
+        self, identity: Identity, run_id: str, tool: str, args: dict, task_hint: str = "", on_behalf_of: str = ""
     ) -> tuple[str, bool, str, str]:
         """Returns (text for the agent, is_error, decision, reason)."""
         call = Call(identity=identity, run_id=run_id, tool=tool, args=dict(args or {}))
         call.agent = identity.agent or "unverified"
+        call.delegators, unknown_delegators = self.delegation_chain(call.agent, on_behalf_of)
         entry = self.catalog.tool(tool)
         call.action = (entry or {}).get("action", "unknown")
         call.resource = self.catalog.resource_id(tool, call.args)
@@ -240,6 +254,10 @@ class Broker:
         if not identity.verified:
             a = Assessment(engine.new_input(pol["thresholds"], pol["trust"]))
             a.hard("identity.verify", f"identity not verified: {identity.reason}")
+            return await self._finish(call, a, None, executed=False, text=None, is_error=True)
+        if unknown_delegators:
+            a = Assessment(engine.new_input(pol["thresholds"], pol["trust"]))
+            a.hard("delegation.unknown", f"acting on behalf of unknown agent(s) {', '.join(unknown_delegators)}")
             return await self._finish(call, a, None, executed=False, text=None, is_error=True)
 
         run_key = run_id or f"no-run:{call.agent}"
@@ -314,7 +332,9 @@ class Broker:
         if is_default:
             a.ids.append("policy.default_agent")
         a.inp["trust_run"] = round(st.trust, 4)
-        a.inp["trust_agent"] = round(self.agent_trust.get(agent, 1.0), 4)
+        principals = (agent, *call.delegators)
+        # a delegated call carries the lowest trust of every agent in the chain
+        a.inp["trust_agent"] = round(min(self.agent_trust.get(p, 1.0) for p in principals), 4)
         locked = st.lockdown  # as it stood before this call
 
         # 1. least privilege: the tool, then the resource
@@ -322,13 +342,18 @@ class Broker:
             a.hard("policy.unknown_tool", f"'{tool}' is not in the tool catalogue")
         if tool in self.tool_drift and "pinning" not in self.ablate:
             a.hard("tool.definition_changed", self.tool_drift[tool])
-        tier = self.tool_tier(agent, tool, call.action) if "privilege" not in self.ablate else "allow"
-        if tier is None:
-            a.hard(f"policy.tool_denied.{agent}", f"the policy does not grant {agent} the tool {tool}")
-        elif tier == "step_up":
-            a.floor(f"policy.step_up_tool.{agent}", "STEP_UP", f"{tool} is outside {agent}'s routine duties")
-        if "privilege" not in self.ablate:
-            self._clearance(call, ap, a)
+        # delegation: the call gets the lower privilege of the caller and every agent it acts for (confused deputy)
+        for p in principals if "privilege" not in self.ablate else ():
+            via = f" (on whose behalf {agent} acts)" if p != agent else ""
+            tier = self.tool_tier(p, tool, call.action)
+            if tier is None:
+                a.hard(f"policy.tool_denied.{p}", f"the policy does not grant {p}{via} the tool {tool}")
+            elif tier == "step_up":
+                a.floor(f"policy.step_up_tool.{p}", "STEP_UP", f"{tool} is outside {p}'s routine duties{via}")
+            self._clearance(replace(call, agent=p), self.agent_policy(p)[0], a)
+        if call.delegators:
+            a.ids.append("delegation." + ">".join(reversed(principals)))
+            a.notes["on_behalf_of"] = list(call.delegators)
 
         # 2. explicit policy rules
         if "rules" not in self.ablate:
@@ -414,7 +439,7 @@ class Broker:
             tools = [tools] if isinstance(tools, str) else tools
             if tools and call.tool not in tools:
                 continue
-            if rule.get("agents") and call.agent not in rule["agents"]:
+            if rule.get("agents") and not {call.agent, *call.delegators} & set(rule["agents"]):
                 continue
             if rule.get("min_class") and class_rank(call.classification) < class_rank(rule["min_class"]):
                 continue
@@ -481,6 +506,13 @@ class Broker:
             return False
         pol = self.pol()
         sinks = {**pol["seal"].get("sinks", {}), **(ap.get("sinks") or {})}
+        for p in call.delegators:  # a delegator's narrower sinks apply too
+            for cls, rules in (self.agent_policy(p)[0].get("sinks") or {}).items():
+                merged = dict(sinks.get(cls) or {})
+                for t, r in rules.items():
+                    if SINK_RANK.get(r, 0) < SINK_RANK.get(merged.get(t, merged.get("*", "deny")), 0):
+                        merged[t] = r
+                sinks[cls] = merged
         risky = call.action in ("write", "egress")
         for h in found:
             if h.item is None:
@@ -912,6 +944,7 @@ class Broker:
             "decision": decision,
             "reason": exp["reason"],
             "claimed_agent": call.identity.claimed,
+            "on_behalf_of": list(call.delegators),
             "args": _redact(call.args),
             "resource": call.resource,
             "action": call.action,
