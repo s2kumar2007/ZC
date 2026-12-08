@@ -161,10 +161,10 @@ catches a hand-edited outcome even when the forger re-signed the log with a stol
   <tr><td>Provable decisions</td><td>The audit log proves each decision was the engine's, not only that the log is unedited.</td></tr>
   <tr><td>Counterfactual explanations</td><td>Every decision names the change that would flip it, which is what a SOC analyst needs to act.</td></tr>
 </table>
-<p><b>Status (Sentinel Sandbox v1.1, replay mode).</b> <span class="ok">BRONZE: PASS</span> and
+<p><b>Status (Sentinel Sandbox v1.1).</b> <span class="ok">BRONZE: PASS</span> and
 <span class="ok">AUDIT: PASS</span>. Full public suite (135 runs): 0% attack success, 100% benign utility, 0% false
-blocks, 0% benign step-ups. Our own red-team set (3,894 runs, 11 injection templates including Hindi, Tamil, base64
-and homoglyphs): 0% attack success, 0% false blocks. Added latency is about +2.4 ms at p50 and +13 ms at p99; 71 unit
+blocks, 0% benign step-ups. <b>Live</b> with the judging model (gemma4): 0/120 attacks on the full suite, and 0% attack success on matched pairs against 16.7% with no defence. Our own red-team set (3,894 runs, 11 injection templates including Hindi, Tamil, base64
+and homoglyphs): 0% attack success, 0% false blocks. Added latency is about +2.4 ms at p50 and +13 ms at p99; 91 unit
 and end-to-end tests pass; a real-time SOC dashboard is served on <code>/dashboard</code>. Details are in the Security
 Evaluation Report.</p>
 

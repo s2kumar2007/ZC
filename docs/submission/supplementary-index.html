@@ -33,7 +33,7 @@
   <tr><td>Single-command sandbox reproduction</td><td><code>SANDBOX=/path/to/sentinel-sandbox scripts/reproduce.sh bronze</code> (or <code>full</code>, <code>redteam</code>)</td></tr>
   <tr><td>Container</td><td><code>docker build -t dwarpal .</code> (<code>Dockerfile</code>; CPU only, no network at run time, configured by environment variables; MCP on port 8200)</td></tr>
   <tr><td>Audit verify command</td><td><code>dwarpal verify &lt;log&gt; [--replay]</code></td></tr>
-  <tr><td>Tests</td><td><code>uv run pytest</code> (71 unit and end-to-end tests)</td></tr>
+  <tr><td>Tests</td><td><code>uv run pytest</code> (91 unit and end-to-end tests)</td></tr>
   <tr><td>SOC dashboard</td><td><code>http://&lt;broker&gt;:8200/dashboard</code>, served by the broker (live feed over server-sent events, per-agent trust, tripwire alerts, audit status, policy version)</td></tr>
 </table>
 
@@ -50,6 +50,7 @@
   <tr><td><code>evidence/full-check.txt</code>, <code>full-report.json</code></td><td>Raw public <code>full</code> suite output and report</td></tr>
   <tr><td><code>evidence/audit-log/</code></td><td>The signed audit log of the Bronze + full session (450 records) with its signed head and public key</td></tr>
   <tr><td><code>evidence/audit-test.txt</code>, <code>verify-replay.txt</code></td><td><code>AUDIT: PASS</code> and the replay result (0 mismatches)</td></tr>
+  <tr><td><code>evidence/live/</code></td><td>Live-mode evidence with the judging model (gemma4): check outputs, per-suite reports, merged scores and a signed audit log (<code>AUDIT: PASS</code>, 0 replay mismatches)</td></tr>
   <tr><td><code>redteam/</code></td><td>Our own red-team set: 15 benign tasks, 10 attacks and 9 injection templates</td></tr>
   <tr><td><code>docs/submission/</code></td><td>Sources of these PDFs; rebuild with <code>python scripts/build_pdfs.py</code></td></tr>
 </table>
