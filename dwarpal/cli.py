@@ -7,6 +7,7 @@
   dwarpal view LOG [--run ID]           human-readable view
   dwarpal explain LOG SEQ               the full explanation of one decision
   dwarpal policy check [FILE]           validate a policy file without loading it into a broker
+  dwarpal policy preview FILE [--log]   replay recent decisions under a candidate policy; show what would change
 """
 
 from __future__ import annotations
@@ -110,6 +111,29 @@ def _policy_check(a) -> int:
     return 0
 
 
+def _policy_preview(a) -> int:
+    from .catalog import Catalog
+    from .config import Settings
+    from .policy import PolicyError
+    from .preview import preview, render, to_json
+
+    s = Settings()
+    try:
+        report = preview(
+            a.log or s.audit_log, a.file, a.current or s.policy_path, Catalog(a.catalog or s.catalog_dir or None),
+            last=a.last,
+        )
+    except (OSError, PolicyError, RuntimeError) as e:
+        print(f"PREVIEW FAILED: {e}", file=sys.stderr)
+        return 2
+    if a.json:
+        print(to_json(report))
+    else:
+        for line in render(report, a.show):
+            print(line)
+    return 1 if a.fail_on_change and report["changed"] else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser("dwarpal", description="Dwarpal zero-trust broker for AI agent tool calls")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -148,6 +172,15 @@ def main(argv: list[str] | None = None) -> int:
     pcs = pc.add_subparsers(dest="pcmd", required=True)
     chk = pcs.add_parser("check")
     chk.add_argument("file", nargs="?")
+    pv = pcs.add_parser("preview", help="replay recent decisions under a candidate policy before it goes live")
+    pv.add_argument("file", help="the candidate policy file")
+    pv.add_argument("--log", help="audit log (default: $DWARPAL_AUDIT_LOG)")
+    pv.add_argument("--current", help="policy in force (default: $DWARPAL_POLICY)")
+    pv.add_argument("--catalog", help="catalogue directory (default: $SENTINEL_CATALOG_DIR)")
+    pv.add_argument("--last", type=int, default=500, help="replay the last N decisions (0: all)")
+    pv.add_argument("--show", type=int, default=40)
+    pv.add_argument("--json", action="store_true")
+    pv.add_argument("--fail-on-change", action="store_true", help="exit 1 if any decision would change (for CI)")
 
     a = p.parse_args(argv)
     if a.cmd == "serve":
@@ -168,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "explain":
         return _explain(a)
     if a.cmd == "policy":
-        return _policy_check(a)
+        return _policy_preview(a) if a.pcmd == "preview" else _policy_check(a)
     return 2
 
 

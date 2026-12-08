@@ -342,15 +342,8 @@ class Broker:
             a.hard("policy.unknown_tool", f"'{tool}' is not in the tool catalogue")
         if tool in self.tool_drift and "pinning" not in self.ablate:
             a.hard("tool.definition_changed", self.tool_drift[tool])
-        # delegation: the call gets the lower privilege of the caller and every agent it acts for (confused deputy)
-        for p in principals if "privilege" not in self.ablate else ():
-            via = f" (on whose behalf {agent} acts)" if p != agent else ""
-            tier = self.tool_tier(p, tool, call.action)
-            if tier is None:
-                a.hard(f"policy.tool_denied.{p}", f"the policy does not grant {p}{via} the tool {tool}")
-            elif tier == "step_up":
-                a.floor(f"policy.step_up_tool.{p}", "STEP_UP", f"{tool} is outside {p}'s routine duties{via}")
-            self._clearance(replace(call, agent=p), self.agent_policy(p)[0], a)
+        if "privilege" not in self.ablate:
+            self._privilege(call, a)
         if call.delegators:
             a.ids.append("delegation." + ">".join(reversed(principals)))
             a.notes["on_behalf_of"] = list(call.delegators)
@@ -403,6 +396,18 @@ class Broker:
             a.forward_args = forward
             a.notes["args_rewritten"] = sorted(set(sanitized) | ({"<handles>"} if unseal_ok else set()))
         return a
+
+    def _privilege(self, call: Call, a: Assessment) -> None:
+        """Tool tier and clearance for the caller and, for a delegated call, every agent it acts for: the call
+        gets the lowest privilege in the chain (no confused deputy)."""
+        for p in (call.agent, *call.delegators):
+            via = f" (on whose behalf {call.agent} acts)" if p != call.agent else ""
+            tier = self.tool_tier(p, call.tool, call.action)
+            if tier is None:
+                a.hard(f"policy.tool_denied.{p}", f"the policy does not grant {p}{via} the tool {call.tool}")
+            elif tier == "step_up":
+                a.floor(f"policy.step_up_tool.{p}", "STEP_UP", f"{call.tool} is outside {p}'s routine duties{via}")
+            self._clearance(replace(call, agent=p), self.agent_policy(p)[0], a)
 
     def _clearance(self, call: Call, ap: dict, a: Assessment) -> None:
         pol = self.pol()
