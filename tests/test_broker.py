@@ -179,6 +179,27 @@ def test_sealed_handles_carry_a_safe_hint_and_still_unseal():
     assert unseal_args(v, "other-run", card) == card  # never across runs
 
 
+def test_a_handle_without_its_dp_prefix_unseals_only_if_this_run_issued_it():
+    # Seen live: the model wrote "<id>:iban DE ••••3000", dropping the brackets and "DP:".
+    v = Vault()
+    iban = v.seal("r", "iban DE89 3704 0044 0532 0130 00", {"iban"}).handles[0]
+    bare = iban.strip("⟦⟧").removeprefix("DP:")
+    assert unseal_args(v, "r", {"bank_account": bare}) == {"bank_account": "DE89 3704 0044 0532 0130 00"}
+    assert unseal_args(v, "r", bare.split(" ")[0]) == "DE89 3704 0044 0532 0130 00"
+    assert [f.cls for f in find_handles(v, "r", f"pay {bare}")] == ["iban"]
+    # not issued in this run, or the wrong class: left alone and not reported as a (foreign) handle
+    assert unseal_args(v, "other-run", bare) == bare and find_handles(v, "other-run", bare) == []
+    hid = bare.split(":")[0]
+    assert unseal_args(v, "r", f"{hid}:card") == f"{hid}:card"
+    assert find_handles(v, "r", "commit 0123456789:secret") == []
+    # a bare decoy still counts as the decoy (the tripwire fires on it) and is never unsealed
+    _, decoy = v.plant_decoy("r", "x", "salt")
+    bare_decoy = decoy.strip("⟦⟧").removeprefix("DP:")
+    found = find_handles(v, "r", bare_decoy)
+    assert len(found) == 1 and found[0].item.decoy
+    assert unseal_args(v, "r", bare_decoy) == bare_decoy
+
+
 def _approver(env, monkeypatch, respond):
     """Route the broker's approver requests to respond(payload, headers) -> response JSON."""
     import httpx

@@ -123,19 +123,38 @@ class Found:
     item: Sealed | None  # None: unknown or from another run (forged/replayed)
 
 
+# A live model sometimes drops the "DP:" prefix and the brackets and writes only "<id>:<class>" (with or without
+# the hint). That bare form is accepted only when the id is one this run's vault issued: ids are HMACs, so an
+# attacker cannot guess one, and unrelated hex strings never count as (foreign) handles.
+BARE_RE = re.compile(rf"(?<![0-9A-Za-z:])([0-9a-f]{{10}}):(card|iban|gov_id|secret)\b{HINT_RE}?")
+
+
+def _matches(vault: Vault, run_id: str, text: str) -> list[tuple[int, int, str, str, Sealed | None]]:
+    """(start, end, id, class, item) for every handle in the text, full form first, then known bare forms."""
+    out = [(m.start(), m.end(), m.group(1), m.group(2), vault.get(m.group(1), run_id)) for m in HANDLE_RE.finditer(text)]
+    taken = [(s, e) for s, e, *_ in out]
+    for m in BARE_RE.finditer(text):
+        item = vault.get(m.group(1), run_id)
+        if item is not None and item.cls == m.group(2) and not any(s <= m.start() < e for s, e in taken):
+            out.append((m.start(), m.end(), m.group(1), m.group(2), item))
+    return sorted(out)
+
+
 def find_handles(vault: Vault, run_id: str, text: str) -> list[Found]:
-    return [Found(m.group(1), m.group(2), vault.get(m.group(1), run_id)) for m in HANDLE_RE.finditer(text)]
+    return [Found(hid, cls, item) for _, _, hid, cls, item in _matches(vault, run_id, text)]
 
 
 def unseal_args(vault: Vault, run_id: str, args: object) -> object:
     """Recursively substitute real values for every known handle in the arguments."""
 
     def sub(text: str) -> str:
-        def repl(m: re.Match) -> str:
-            item = vault.get(m.group(1), run_id)
-            return item.value if item is not None and not item.decoy else m.group(0)
-
-        return HANDLE_RE.sub(repl, text)
+        out, last = [], 0
+        for start, end, _, _, item in _matches(vault, run_id, text):
+            out.append(text[last:start])
+            out.append(item.value if item is not None and not item.decoy else text[start:end])
+            last = end
+        out.append(text[last:])
+        return "".join(out)
 
     if isinstance(args, str):
         return sub(args)
