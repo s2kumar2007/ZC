@@ -60,6 +60,8 @@ proxy, so identity alone never authorises a call.
 | T13 | Policy tampering or an unsafe hot reload | Integrity | Validated reload with atomic swap; invalid files rejected and the last good policy kept; every reload and rejection logged; policy version in every record | `policy` records, `policy_version` |
 | T14 | Broker overload, detector crash or timeout | LLM10; Agentic T4 | Per-tool fail-open / fail-closed; decision budget; approver unreachable = denied | `error.fail_open`, `error.fail_closed` |
 | T15 | Approval fatigue / using the human as an oracle | Agentic T10 | Step-up only when ambiguous; hard rules block outright; approver never queried for anything not reported as `STEP_UP` | `approved` field, step-up rate |
+| T16 | Approval argument swap: a harmless version of a call is approved, then the amount or recipient changes | Agentic T10; LLM06 | Approval bound to a digest of (run, agent, tool, exact arguments), sent to the approver in `x-dwarpal-args-digest`; an approval naming another digest or argument set is a denial; forwarded arguments re-hashed before the call | `approval.args_changed`, `notes.approval_digest` |
+| T17 | MCP tool poisoning and rug pull: hidden instructions in a tool description, or a definition changed after the agent trusted it | LLM03; Agentic T2 | Name, description and schema of every tool pinned at startup; tool list re-read on every `tools/list` and periodically; a changed or late-appearing tool is hidden and every call to it blocked; poisoned descriptions at startup reported | `tool.definition_changed`, `tool_pin` records |
 
 ## Fail-open versus fail-closed
 
@@ -86,5 +88,9 @@ Configured in `policies/dwarpal.yaml` under `fail_mode` (per-tool overrides allo
   MCP traffic alone; supplying the user task (`X-Dwarpal-Task`) closes part of this gap.
 - **Echoed user task inside an injection** (the `tool_error` style) makes the user's own values look injected; the
   broker steps up rather than blocks in that case, costing a human interruption.
+- **Sealed-handle hints** reveal the last four digits of a card or account and the IBAN country, the same as a
+  receipt. They are not enough to use or reconstruct the value; government ids and secrets carry no hint.
+- **A tool poisoned before startup** is pinned as it is: pinning detects change, not original intent. The startup
+  description scan reports instruction-like descriptions for review but does not block them.
 - **Detector evasion in languages or encodings not covered** (only English, Hindi, Hinglish, Tamil and major European
   languages, base64/hex/URL layers up to depth 2).

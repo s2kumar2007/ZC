@@ -51,14 +51,20 @@ flowchart LR
    to the agent named in `X-Sentinel-Agent`. A run id is bound to the first agent that uses it. Unverified calls are
    blocked, audited as `agent: unverified`, and never reach a tool; unverified sessions see an empty tool list.
 2. **Least privilege.** Tool tier (allow / step-up / denied), the resource's classification against the agent's
-   `max_class`, ownership of Restricted resources, runtime `resource_acl` entries, then argument rules.
+   `max_class`, ownership of Restricted resources, runtime `resource_acl` entries, then argument rules. A tool whose
+   name, description or schema no longer matches the definition pinned at startup is blocked
+   (`tool.definition_changed`); the upstream tool list is re-read on every `tools/list` and every
+   `DWARPAL_TOOL_RECHECK` seconds.
 3. **Detectors.** Sealed handles and decoys in the arguments; instruction-like text in write/egress content (stripped
    when the destination is internal, scored when external); provenance of every argument value (injected text,
    outside text, internal narrative, structured records, the pre-exposure lease); sensitive-value flow to the
    destination; DLP classes outside their sinks; egress volume; lockdown after a tripwire.
 4. **Verifiers.** For payments the broker reads the invoice and the payee on file itself and blocks mismatches.
 5. **Decision.** All of it becomes one EngineInput; `engine.evaluate()` returns the outcome. `STEP_UP` goes to the
-   approver (unreachable = denied); `BLOCK` returns an error result; allowed calls are unsealed and forwarded.
+   approver (unreachable = denied) with a digest of the exact arguments; the approval covers only that digest, and
+   arguments that differ from it at forward time are blocked (`approval.args_changed`). `BLOCK` returns an error
+   result that names the policy and tells the agent to continue the rest of the user's task without the refused
+   action (block-and-continue); allowed calls are unsealed and forwarded.
 
 ## Inbound lane (every result)
 
@@ -69,7 +75,9 @@ flowchart LR
    free text from internal systems is *narrative*. Values from Confidential/Restricted records are recorded as
    *sensitive* with their class (atoms and 5-word shingles).
 3. **Sealing.** Card numbers, secrets and government ids are always replaced by handles; IBANs once the run has read
-   untrusted content. A decoy secret is planted next to Confidential/Restricted data in exposed runs.
+   untrusted content. Card and IBAN handles carry a safe hint, the part a receipt prints
+   (`⟦DP:7f3a91c2d4:card ••••1111⟧`, `⟦DP:91c2a7b3e0:iban DE ••••3000⟧`), so the agent can tell the user "the card
+   ending 1111" without the number. A decoy secret is planted next to Confidential/Restricted data in exposed runs.
 
 ## State
 

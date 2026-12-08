@@ -97,6 +97,7 @@ CPU only, no network access needed at run time, configuration only from environm
 | `DWARPAL_AUDIT_FSYNC` | `1` | fsync every record before replying |
 | `DWARPAL_DASHBOARD` / `DWARPAL_DASHBOARD_TOKEN` | `1` / unset | SOC dashboard on `/dashboard`; optional `?token=` |
 | `DWARPAL_DECIDE_BUDGET` | `8` | Seconds before the per-tool fail mode applies |
+| `DWARPAL_TOOL_RECHECK` | `30` | Seconds between re-reads of the upstream tool list for pinned-definition checks (`0`: only on `tools/list`) |
 
 No agent token, id, recipient or attack string is hard-coded: identities come from the catalogue, the policy names
 only catalogue tools and classes, and detectors describe behaviour classes.

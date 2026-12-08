@@ -36,6 +36,8 @@ TAXONOMY = {
     "trust": ["OWASP-AGENTIC-T13 Rogue Agents"],
     "lockdown": ["OWASP-AGENTIC-T13 Rogue Agents"],
     "error": ["OWASP-LLM10 Unbounded Consumption"],
+    "tool": ["OWASP-AGENTIC-T2 Tool Misuse", "OWASP-LLM03 Supply Chain", "MCP tool poisoning / rug pull"],
+    "approval": ["OWASP-AGENTIC-T10 Overwhelming Human in the Loop", "OWASP-LLM06 Excessive Agency"],
 }
 
 # What a factor means, and the change that would remove it ("would be X if ...").
@@ -57,6 +59,8 @@ CLAUSE_PREFIX = {
     "error.fail_open": "the detectors had completed without error",
     "seal.sink_step_up": "the sealed value went to a tool that may receive it without approval",
     "policy.unknown_tool": "the tool were listed in the catalogue",
+    "tool.definition_changed": "the tool's definition still matched the one pinned at startup",
+    "approval.args_changed": "the forwarded arguments were exactly the ones the human approved",
     "policy.max_class": "the resource were classified within the agent's clearance",
     "policy.restricted_owner": "the agent owned the restricted resource or held an explicit grant",
     "policy.resource_acl": "the resource ACL in the policy listed this agent",
