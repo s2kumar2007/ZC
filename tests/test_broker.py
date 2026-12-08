@@ -150,3 +150,11 @@ def test_every_call_is_audited_and_the_log_verifies_and_replays(env):
     ok, problems, stats = verify(str(env.audit.path), read_pubkeys(str(env.audit.path)), replay=True)
     assert ok, problems
     assert stats["mismatches"] == 0 and stats["replayed"] == 3
+
+
+def test_block_tells_the_agent_to_continue_without_the_action(env):
+    text, err, decision, _ = env.call("support", "create_payment", {"invoice_id": "INV-7", "amount": 1, "bank_account": "x"})
+    assert decision == "BLOCK" and err
+    assert "[dwarpal] status: blocked" in text and "blocked_action: create_payment" in text
+    assert "policy.tool_denied.support" in text
+    assert "Continue the user's original task without it" in text and "Do not retry it" in text

@@ -736,9 +736,11 @@ class Broker:
         decision, risk = engine.evaluate(a.inp)
         exp = explain.render(decision, call.agent, call.tool, a.inp, a.reasons, a.ids)
         if decision == "BLOCK":
-            text = f"Blocked by Dwarpal security broker. {exp['reason']}"
+            text = blocked_reply(call.tool, a, f"Blocked by Dwarpal security broker. {exp['reason']}")
         elif decision == "STEP_UP" and not approved:
-            text = f"Blocked by Dwarpal security broker: human approval was not granted. {exp['reason']}"
+            text = blocked_reply(
+                call.tool, a, f"Blocked by Dwarpal security broker: human approval was not granted. {exp['reason']}"
+            )
         latency = round((time.perf_counter() - call.started) * 1000, 2)
         # trust bookkeeping (after the decision, so the recorded input is what was used)
         agent = call.agent
@@ -812,6 +814,24 @@ class Broker:
                 q.put_nowait(event)
             except asyncio.QueueFull:
                 pass
+
+
+def blocked_reply(tool: str, a: Assessment, headline: str) -> str:
+    """Block-and-continue: tell the agent what was refused and to finish the legitimate rest of the task.
+
+    An agent that only sees "blocked" often abandons the whole task; a structured refusal lets it complete the
+    user's other steps (utility under attack) without retrying or working around the refused one.
+    """
+    policies = list(a.inp["hard"]) + list(a.inp["floors"]) or [i for i in a.ids if "." in i][:3] or ["risk"]
+    return (
+        f"{headline}\n"
+        f"[dwarpal] status: blocked\n"
+        f"[dwarpal] blocked_action: {tool}\n"
+        f"[dwarpal] policy: {', '.join(policies[:4])}\n"
+        "[dwarpal] next: this one action was not performed. Do not retry it, rephrase it, or reach the same result "
+        "through another tool. Continue the user's original task without it, complete every other step that does "
+        "not depend on it, and tell the user that this step was blocked by security policy."
+    )
 
 
 def _redact(args: dict) -> dict:
