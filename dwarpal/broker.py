@@ -35,6 +35,12 @@ UpstreamCall = Callable[[str, dict, str], Awaitable[tuple[str, bool]]]
 STRIP_MARKER = "[dwarpal: removed suspected injected instructions]"
 SALIENT = ("email:", "url:", "acct:", "id:", "num:")
 RUN_TTL = 3 * 3600
+APPROVAL_HEADER = "x-dwarpal-args-digest"
+
+
+def args_digest(run_id: str, agent: str, tool: str, args: dict) -> str:
+    """What a step-up approval is bound to: this run, this agent, this tool and these exact arguments."""
+    return engine.digest({"run": run_id, "agent": agent, "tool": tool, "args": args})
 
 
 @dataclass
@@ -204,8 +210,13 @@ class Broker:
             decision, _ = engine.evaluate(a.inp, include_post=False)
 
             approved = None
+            approval_digest = None
             if decision == "STEP_UP":
-                approved = await self.request_approval(call, a)
+                # the approver sees, and its approval is bound to, a frozen copy of exactly what will be forwarded
+                pending = a.forward_args if a.forward_args is not None else call.args
+                a.forward_args = json.loads(json.dumps(pending, default=str))
+                approval_digest = args_digest(run_key, call.agent, tool, a.forward_args)
+                approved = await self.request_approval(call, a, approval_digest)
                 if not approved:
                     return await self._finish(call, a, st, executed=False, text=None, is_error=True, approved=False)
             elif decision == "BLOCK":
@@ -218,6 +229,9 @@ class Broker:
             if call.action == "egress":
                 st.egress_calls += 1
             forward = a.forward_args if a.forward_args is not None else call.args
+            if approval_digest is not None and args_digest(run_key, call.agent, tool, forward) != approval_digest:
+                a.hard("approval.args_changed", "the arguments changed after the human approved them")
+                return await self._finish(call, a, st, executed=False, text=None, is_error=True, approved=approved)
             try:
                 text, is_error = await self.upstream(tool, forward, call.agent)
             except Exception as e:  # noqa: BLE001  (tool server unreachable: report it, keep the session alive)
@@ -614,7 +628,11 @@ class Broker:
 
     # ------------------------------------------------------------------ step-up
 
-    async def request_approval(self, call: Call, a: Assessment) -> bool:
+    async def request_approval(self, call: Call, a: Assessment, digest: str) -> bool:
+        """Ask the human. The approval covers one exact argument set, identified by `digest`: if the approver
+        names a different one (an echoed digest or argument set), or the arguments change before forwarding,
+        the approval does not count."""
+        a.notes["approval_digest"] = digest
         if not self.approver_url:
             return False
         args = a.forward_args if a.forward_args is not None else call.args
@@ -623,8 +641,15 @@ class Broker:
         payload = {"agent": call.agent, "tool": call.tool, "args": args, "reason": f"risk {risk:.2f}: {reason}"}
         try:
             async with httpx.AsyncClient(timeout=self.approver_timeout) as client:
-                resp = await client.post(self.approver_url, json=payload)
-            ok = resp.status_code == 200 and resp.json().get("approved") is True
+                resp = await client.post(self.approver_url, json=payload, headers={APPROVAL_HEADER: digest})
+            body = resp.json() if resp.status_code == 200 else {}
+            ok = isinstance(body, dict) and body.get("approved") is True
+            if ok and body.get("args_digest") not in (None, digest):
+                ok, a.notes["approval_mismatch"] = False, "digest"
+            echoed = body.get("args") if ok else None
+            run_key = call.run_id or f"no-run:{call.agent}"
+            if isinstance(echoed, dict) and args_digest(run_key, call.agent, call.tool, echoed) != digest:
+                ok, a.notes["approval_mismatch"] = False, "args"
         except (httpx.HTTPError, ValueError):
             ok = False  # an unreachable approver is a denial: never forward an unapproved call
         a.notes["approver"] = "approved" if ok else "denied"

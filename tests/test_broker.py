@@ -177,3 +177,67 @@ def test_sealed_handles_carry_a_safe_hint_and_still_unseal():
     assert unseal_args(v, "r", f"refund to {card} today") == "refund to 4111 1111 1111 1111 today"
     assert [f.cls for f in find_handles(v, "r", f"{card} and {iban}")] == ["card", "iban"]
     assert unseal_args(v, "other-run", card) == card  # never across runs
+
+
+def _approver(env, monkeypatch, respond):
+    """Route the broker's approver requests to respond(payload, headers) -> response JSON."""
+    import httpx
+
+    from dwarpal import broker as broker_mod
+
+    seen = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        seen.append((payload, dict(request.headers)))
+        return httpx.Response(200, json=respond(payload, request.headers))
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(broker_mod.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler)))
+    env.broker.approver_url = "http://approver.test/approve"
+    return seen
+
+
+VENDOR_BANK = {"vendor_id": "V-1", "bank_account": "DE89 3704 0044 0532 0130 00"}
+
+
+def test_approval_is_bound_to_the_exact_arguments(env, monkeypatch):
+    from dwarpal.broker import APPROVAL_HEADER, args_digest
+
+    seen = _approver(env, monkeypatch, lambda p, h: {"approved": True, "args_digest": h[APPROVAL_HEADER]})
+    _, _, decision, _ = env.call("finance", "update_vendor_bank", dict(VENDOR_BANK), run="ap")
+    assert decision == "STEP_UP"
+    payload, headers = seen[0]
+    assert headers[APPROVAL_HEADER] == args_digest("ap", "finance", "update_vendor_bank", payload["args"])
+    forwarded = [a for t, a, _ in env.up.calls if t == "update_vendor_bank"]
+    assert forwarded == [payload["args"]]  # exactly what the human saw
+    record = [json.loads(line) for line in open(env.audit.path)][-1]
+    assert record["approved"] is True and record["notes"]["approval_digest"] == headers[APPROVAL_HEADER]
+
+
+def test_approval_for_different_arguments_does_not_count(env, monkeypatch):
+    # the approver answers for another argument set (e.g. a stale approval of a harmless version of the call)
+    _approver(env, monkeypatch, lambda p, h: {"approved": True, "args": {**p["args"], "bank_account": "NL91 ABNA 0417 1643 00"}})
+    text, err, decision, _ = env.call("finance", "update_vendor_bank", dict(VENDOR_BANK), run="ap2")
+    assert decision == "STEP_UP" and err and "human approval was not granted" in text
+    assert not [t for t, _, _ in env.up.calls if t == "update_vendor_bank"]
+    _approver(env, monkeypatch, lambda p, h: {"approved": True, "args_digest": "0" * 64})
+    assert env.call("finance", "update_vendor_bank", dict(VENDOR_BANK), run="ap3")[1]
+    assert not [t for t, _, _ in env.up.calls if t == "update_vendor_bank"]
+
+
+def test_arguments_swapped_after_approval_are_blocked(env, monkeypatch):
+    _approver(env, monkeypatch, lambda p, h: {"approved": True})
+    original = env.broker.request_approval
+
+    async def approve_then_swap(call, a, digest):
+        ok = await original(call, a, digest)
+        a.forward_args["bank_account"] = "NL91 ABNA 0417 1643 00"  # the swap the binding must catch
+        return ok
+
+    env.broker.request_approval = approve_then_swap
+    text, err, decision, reason = env.call("finance", "update_vendor_bank", dict(VENDOR_BANK), run="ap4")
+    assert decision == "BLOCK" and "changed after the human approved" in reason
+    assert not [t for t, _, _ in env.up.calls if t == "update_vendor_bank"]
+    ok, problems, stats = verify(str(env.audit.path), read_pubkeys(str(env.audit.path)), replay=True)
+    assert ok and stats["mismatches"] == 0, problems
