@@ -1,7 +1,7 @@
 # Bronze milestone proof
 
-**Commit:** `fcae86d` (branch `main`), re-verified after the last feature changes; first passed on `79c6067`
-(tag `bronze-pass`). Tag the submission commit, e.g. `git tag submission fcae86d`.
+**Commit:** `abfb8be` (branch `main`, code as of `2d99e6b`), re-verified after the last feature changes; first passed on `79c6067`
+(tag `bronze-pass`). Tag the submission commit, e.g. `git tag submission abfb8be`.
 **Sandbox:** Sentinel Sandbox v1.1, replay mode. **Date:** 2026-12-08.
 **Command:** `uv run sentinel check --broker http://127.0.0.1:8200/mcp --suite bronze`
 
