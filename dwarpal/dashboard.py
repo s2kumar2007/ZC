@@ -297,9 +297,9 @@ h1{font-size:28px;line-height:1.2;letter-spacing:-.02em;margin:0;font-weight:600
 /* drawers */
 #scrim{position:fixed;inset:0;background:rgba(8,12,20,.35);opacity:0;visibility:hidden;transition:.3s;z-index:40}
 .drawer{position:fixed;top:0;right:0;bottom:0;width:min(600px,94vw);background:var(--surface);z-index:41;transform:translateX(100%);
-  transition:transform .4s var(--ease);display:flex;flex-direction:column;box-shadow:-20px 0 40px rgba(16,24,40,.12);border-left:1px solid var(--line)}
+  transition:transform .4s var(--ease),visibility .4s;display:flex;flex-direction:column;border-left:1px solid var(--line);visibility:hidden}
 body.d-open #scrim{opacity:1;visibility:visible}
-.drawer.on{transform:none}
+.drawer.on{transform:none;visibility:visible;box-shadow:-20px 0 40px rgba(16,24,40,.12)}
 .drawer header{display:flex;align-items:center;gap:10px;padding:18px 24px;border-bottom:1px solid var(--line)}
 .drawer header h3{margin:0;font-size:16px;font-weight:600}
 .drawer .body{overflow:auto;flex:1;padding:8px 24px 28px}
@@ -529,7 +529,8 @@ async function refresh(){const s=await (await fetch(api("/dashboard/api/state"))
   $("gauges").innerHTML=s.agents.map(a=>{const t=s.trust[a]??1;return `<div class="agent"><span class="n">${esc(a)}</span><span class="bar"><i style="width:${t*100}%;background:${tone(t)}"></i></span><span class="v num">${t.toFixed(2)}</span></div>`}).join("");
   $("runs").innerHTML=s.runs.slice(0,7).map(r=>`<div class="run"><span class="id" title="${esc(r.run)}">${esc(r.run)}</span><span class="a">${esc(r.agent)}</span>
     ${r.lockdown?'<span class="tag bad">locked</span>':r.exposed?'<span class="tag warn">exposed</span>':'<span class="tag">clean</span>'}<span class="num hint">${r.calls} call${r.calls===1?"":"s"}</span></div>`).join("")||'<div class="empty" style="padding:20px 0">No runs yet.</div>';
-  let added=false;for(const e of s.events.slice().reverse())if(isCall(e)&&!byseq.has(e.seq)){byseq.set(e.seq,e);events.push(e);added=true}
+  let added=false;for(const e of s.events.slice().reverse())if(isCall(e)&&!byseq.has(e.seq)){byseq.set(e.seq,e);events.push(e);added=true;
+    if(e.tripwire&&Date.now()-Date.parse(e.ts)<60000)tripwire(e)}  // the stream and this poll race: whichever sees it first raises the alert
   if(added){events.sort((a,b)=>b.seq-a.seq);renderFeed()}charts();return s}
 function connect(){const es=new EventSource(api("/dashboard/api/events"));
   es.onopen=()=>{$("livedot").className="dot live";$("livetxt").textContent="Live"};
