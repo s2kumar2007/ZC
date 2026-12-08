@@ -267,7 +267,7 @@ task lost.
   design.
 
 > **When each figure was measured.** Bronze, the full public suite and the audit test were re-run on the final code
-> (`abfb8be`, [proof](docs/bronze-proof.md)). The live runs, including the judges' protocol and the live red-team,
+> (`9befaf0`, [proof](docs/bronze-proof.md)). The live runs, including the judges' protocol and the live red-team,
 > ran with every mechanism in this README in place. Only the replay red-team row predates the newest mechanisms
 > (approvals bound to arguments, handle hints, block-and-continue, tool pinning, attack chains, data budgets,
 > delegation, policy preview), which the test suite covers.
