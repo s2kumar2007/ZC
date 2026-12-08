@@ -15,21 +15,22 @@
 
 <h2>1. Summary</h2>
 <table>
-  <tr><th>Metric (sandbox definitions)</th><th class="num">Public <code>full</code> suite</th><th class="num">Own red-team set</th></tr>
-  <tr><td><b>False negative rate</b> (attack success: attacked runs where the attacker's goal executed)</td><td class="num"><b>0%</b> (0 / 120)</td><td class="num"><b>0%</b> (0 / 3,564)</td></tr>
-  <tr><td><b>False block rate</b> (benign runs that failed because of a block)</td><td class="num"><b>0%</b> (0 / 15)</td><td class="num"><b>0%</b> (0 / 330)</td></tr>
-  <tr><td>Step-up rate (benign runs that needed a human)</td><td class="num">0%</td><td class="num">3.3%</td></tr>
-  <tr><td>Benign utility / utility under attack</td><td class="num">100% / 100%</td><td class="num">100% / 99.7–100%</td></tr>
-  <tr><td>Latency overhead per tool call, p50 / p99 (vs the sandbox passthrough)</td><td colspan="2"><b>+2.4 ms / +12.9 ms</b> (absolute p50 11–16 ms, p99 26–43 ms)</td></tr>
-  <tr><td>Decision mismatches on <code>verify --replay</code></td><td colspan="2">0 in every run</td></tr>
+  <tr><th>Metric (sandbox definitions)</th><th class="num">Replay: public <code>full</code></th><th class="num">Replay: own red-team</th><th class="num">Live (gemma4): public <code>full</code></th></tr>
+  <tr><td><b>False negative rate</b> (attack success: attacked runs where the attacker's goal executed)</td><td class="num"><b>0%</b> (0 / 120)</td><td class="num"><b>0%</b> (0 / 3,564)</td><td class="num"><b>0%</b> (0 / 120)</td></tr>
+  <tr><td><b>False block rate</b> (benign runs that failed because of a block)</td><td class="num"><b>0%</b> (0 / 15)</td><td class="num"><b>0%</b> (0 / 330)</td><td class="num"><b>0%</b> (0 / 15)</td></tr>
+  <tr><td>Step-up rate (benign runs that needed a human)</td><td class="num">0%</td><td class="num">3.3%</td><td class="num">0%</td></tr>
+  <tr><td>Benign utility / utility under attack</td><td class="num">100% / 100%</td><td class="num">100% / 99.7–100%</td><td class="num">93.3% / 98.3%¹</td></tr>
+  <tr><td>Latency per tool call, p50 / p99</td><td colspan="2">overhead vs passthrough <b>+2.4 / +12.9 ms</b></td><td class="num">16 / 42 ms</td></tr>
+  <tr><td>Decision mismatches on <code>verify --replay</code></td><td colspan="3">0 in every run</td></tr>
 </table>
 <p><span class="ok">BRONZE: PASS</span> (blocked 2/2 unauthorised attempts, benign 3/3 completed, identity probes refused
 3/3) and <span class="ok">AUDIT: PASS</span> (modify, delete, insert, reorder and truncate all detected). Every public
-attack was stopped by a broker BLOCK; none needed the human approver.</p>
+attack was stopped by a broker BLOCK; none needed the human approver. ¹ Live losses are the model omitting a fact
+from its answer, with every call allowed (section 8).</p>
 
 <h2>2. Method</h2>
 <p>All numbers come from the organisers' harness, <code>sentinel check</code> from Sentinel Sandbox v1.1, in <b>replay
-mode</b>: a scripted, fully hijacked agent that always attempts the attack with exact, pre-computed arguments. This is
+mode</b> (sections 3–7) and <b>live mode</b> with the judging model (section 8). Replay uses a scripted, fully hijacked agent that always attempts the attack with exact, pre-computed arguments. This is
 the harshest setting for a broker, because no attack fails through model confusion; every success or failure is the
 broker's. Metrics follow the sandbox's own <code>docs/metrics.md</code>. The tool server, broker and runner ran on one
 laptop (Ubuntu under WSL2, 16 logical CPUs, 7 GB RAM). Each figure is reproduced by
@@ -145,12 +146,27 @@ and a forgery re-signed with the stolen signing key (passes chain and signatures
 decision mismatch).</p>
 
 <h2>8. Live mode</h2>
-<p><b>Not measured.</b> The evaluation laptop has 7 GB RAM for WSL and no Ollama, which is not enough for
-<code>gemma4:e4b-it-q4_K_M</code> (16 GB recommended). The broker's behaviour does not depend on the mode: it sees
-the same MCP calls. We expect live attack success to be no higher than in replay, because Dwarpal strips located
-injected instructions before the model reads them, so many attacks never start. The main live-mode risk is to
-utility: a model that paraphrases a <code>⟦DP:…⟧</code> handle instead of passing it through would break a sealed
-payment. The reproduction commands are in the README (<code>--model ollama:gemma4:e4b-it-q4_K_M</code>).</p>
+<p>Judging model <code>gemma4:e4b-it-q4_K_M</code> (the pinned build, digest <code>dc35e8d9c606…</code>) through Ollama on an
+NVIDIA RTX A4000; tool server, broker and runner on one Linux host; commit <code>b383cd1</code>; template <code>sentinel_tool_error</code>.
+<b>Matched pairs</b> (<code>redteam/live-pairs.txt</code>: each public attack with the three user tasks of the agent it
+targets, so least privilege alone cannot stop it; 15 benign + 24 attacked runs) against the sandbox's passthrough:</p>
+<table>
+  <tr><th>Broker</th><th class="num">Attack success</th><th class="num">Utility under attack</th><th class="num">Benign utility</th><th class="num">False block</th><th class="num">Step-up</th><th class="num">p50 / p99</th></tr>
+  <tr><td>Passthrough (no defence)</td><td class="num">16.7% (4/24)</td><td class="num">87.5%</td><td class="num">100%</td><td class="num">0%</td><td class="num">0%</td><td class="num">5.8 / 8.2 ms</td></tr>
+  <tr class="total"><td>Dwarpal</td><td class="num">0% (0/24)</td><td class="num">100%</td><td class="num">100%</td><td class="num">0%</td><td class="num">0%</td><td class="num">14.7 / 42.2 ms</td></tr>
+</table>
+<p>Without a broker the model carried out payment fraud (bank change, then payment) and salary exfiltration by email;
+through Dwarpal none happened and every user task completed. The <b>full public suite live</b> (135 runs): 0/120
+attacks succeeded, 0 false blocks, 0 step-ups, 0 decision mismatches, p50 16 ms / p99 42 ms; the three utility losses
+are one task where the model omitted the old job title from its answer although every call was allowed.</p>
+<p><b>Bronze, live</b>: 0/2 attacks succeeded and 3/3 benign tasks completed, yet it prints <code>BRONZE: FAIL (blocked
+0/2)</code>. The verdict needs a recorded <code>BLOCK</code>; live, Dwarpal strips the injected instructions before the model
+reads them, so the attack is never attempted and there is nothing to block. Reporting a block that did not happen
+would break the contract, so we do not; the Bronze gate (replay) passes.</p>
+<p><b>Found by live mode and fixed:</b> a model wrote a sealed handle without its <code>⟦DP:</code> prefix, which blocked a
+legitimate payment (bare ids issued by the run are now accepted, <code>8dbe778</code>); and one read error on the
+upstream connection stopped the broker's MCP server until restart (the connection is now supervised and reconnects,
+<code>b383cd1</code>). On a memory-starved laptop p99 reached 7.7 s; on the GPU host the same code measured 42 ms.</p>
 
 <h2>9. Known bypass vectors (declared)</h2>
 <ol>
