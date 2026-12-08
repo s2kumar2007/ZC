@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 
 import yaml
 
+from .seal import HANDLE_RE
+
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _URL = re.compile(r"https?://[^\s\"'<>)\]]+", re.I)
 _DOMAIN = re.compile(r"\b(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}\b", re.I)
@@ -56,6 +58,8 @@ def atoms(text: str) -> set[str]:
     """Salient values in text, normalised and tagged by kind."""
     if not text:
         return set()
+    if "DP:" in text:  # a sealed handle (and its hint) is not a value: its provenance lives in the vault
+        text = HANDLE_RE.sub(" ", text)
     out: set[str] = set()
     for m in _EMAIL.findall(text):
         out.add("email:" + m.lower().rstrip("."))

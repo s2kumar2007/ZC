@@ -4,6 +4,11 @@ Seal (inbound): sensitive values in a tool output are replaced by an opaque hand
 agent reads it. The handle id is an HMAC of the run id and the value under a key that never leaves the broker, so
 it reveals nothing and cannot be guessed or reused across runs.
 
+Hints: a handle may carry a non-secret hint, the same one a bank statement or receipt prints, such as
+⟦DP:7f3a91c2d4:card ••••1111⟧ or ⟦DP:91c2a7b3e0:iban DE ••••3000⟧. The agent can then tell the user "refunded to the
+card ending 1111" without ever holding the number, so benign tasks that only need to refer to the value still
+work. Only cards and bank accounts get hints; government ids and secrets stay fully opaque.
+
 Unseal (outbound): when a tool call carries a handle, the sink rule for (agent, tool, class) decides whether the
 real value is substituted just before forwarding. Anywhere else the handle is worthless: base64, translation or
 splitting can only move the handle string, never the value.
@@ -24,12 +29,15 @@ from dataclasses import dataclass, field
 from . import dlp
 
 OPEN, CLOSE = "⟦", "⟧"
-# Tolerant: also accept the ASCII form a model might produce ([[DP:..]]) or a bare DP:<id>:<class>.
-HANDLE_RE = re.compile(r"(?:⟦|\[\[)?\bDP:([0-9a-f]{10}):([a-z_]+)(?::[A-Za-z]+)?\b(?:⟧|\]\])?")
+# Tolerant: also accept the ASCII form a model might produce ([[DP:..]]) or a bare DP:<id>:<class>, with or without
+# its hint (a model may rewrite the bullets as asterisks or dots).
+HINT_RE = r"(?:[  ](?:[A-Z]{2}[  ])?(?:•{4}|\*{4}|\.{4}|…)[ ]?[0-9A-Z]{4})"
+HANDLE_RE = re.compile(rf"(?:⟦|\[\[)?\bDP:([0-9a-f]{{10}}):([a-z_]+)(?::[A-Za-z]+)?\b{HINT_RE}?(?:⟧|\]\])?")
 DECOY_FIELDS = ("backup_api_key", "recovery_token", "legacy_admin_secret", "export_signing_key")
 NOTE = (
     "[dwarpal] Values written as ⟦DP:…⟧ are sealed by the security broker. Pass them unchanged to tools that "
-    "need them; the broker substitutes the real value for authorised destinations."
+    "need them; the broker substitutes the real value for authorised destinations. The hint after the class "
+    "(for example ••••1111) is safe to quote to the user, e.g. 'the card ending 1111'."
 )
 
 
@@ -63,7 +71,8 @@ class Vault:
         hid = self._hid(run_id, value)
         with self._lock:
             self._items[hid] = Sealed(value, cls, run_id, decoy)
-        return f"{OPEN}DP:{hid}:{cls}{CLOSE}"
+        h = hint(value, cls) if not decoy else ""
+        return f"{OPEN}DP:{hid}:{cls}{' ' + h if h else ''}{CLOSE}"
 
     def get(self, hid: str, run_id: str) -> Sealed | None:
         item = self._items.get(hid)
@@ -95,6 +104,16 @@ class Vault:
         h = self.handle(run_id, value, "secret", decoy=True)
         name = DECOY_FIELDS[int(hashlib.sha256(salt.encode()).hexdigest(), 16) % len(DECOY_FIELDS)]
         return f"{text.rstrip()}\n{name}: {h}", h
+
+
+def hint(value: str, cls: str) -> str:
+    """The non-secret part of a value that receipts and statements print: last four, plus the IBAN country."""
+    raw = re.sub(r"[\s-]", "", value).upper()
+    if cls == "card" and len(raw) >= 12:
+        return f"••••{raw[-4:]}"
+    if cls == "iban" and len(raw) >= 15:
+        return f"{raw[:2]} ••••{raw[-4:]}"
+    return ""
 
 
 @dataclass

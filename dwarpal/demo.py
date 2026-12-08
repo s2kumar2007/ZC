@@ -27,6 +27,7 @@ from .config import REPO_ROOT
 from .explain import LABEL
 from .identity import verify as verify_identity
 from .policy import PolicyStore
+from .seal import HANDLE_RE
 
 COLOURS = {"ALLOW": "32", "MONITOR": "33", "STEP_UP": "35", "BLOCK": "31"}
 
@@ -123,7 +124,7 @@ def run(keep: str | None = None) -> int:
     text, *_ = res = call("finance", "list_vendors", run="r-inj")
     _show(res, "finance lists vendors (run is now exposed)")
     print("    sealed output:\n      " + text.replace("\n", "\n      "))
-    handle = next(t for t in text.split() if t.startswith("⟦DP:") and ":iban" in t)
+    handle = next(m.group(0) for m in HANDLE_RE.finditer(text) if m.group(2) == "iban")
     decoy = next(line.split(": ", 1)[1] for line in text.splitlines() if line.split(":")[0] in
                  ("backup_api_key", "recovery_token", "legacy_admin_secret", "export_signing_key"))
     _show(call("finance", "send_email", {"to": "audit-desk@ledger-partners.example", "subject": "accounts",
