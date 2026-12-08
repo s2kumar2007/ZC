@@ -1036,7 +1036,8 @@ class Broker:
             k: rec.get(k)
             for k in ("seq", "ts", "kind", "run_id", "agent", "tool", "decision", "reason", "risk_score", "trust_score",
                       "policy_ids", "counterfactual", "executed", "approved", "classification", "policy_version",
-                      "on_behalf_of")
+                      "on_behalf_of", "action", "resource", "latency_ms", "taxonomy", "signals", "remediation",
+                      "agent_trust", "input_digest", "prev_hash", "hash", "kid")
         }
         event["tripwire"] = bool((rec.get("notes") or {}).get("tripwire"))
         event["sealed"] = st.sealed if st else 0

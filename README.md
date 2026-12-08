@@ -144,20 +144,24 @@ A real-time console served by the broker itself at **`http://127.0.0.1:8200/dash
 `DWARPAL_DASHBOARD_TOKEN` to require `?token=`).
 
 <p align="center">
-  <img src="docs/assets/dashboard.png" alt="Dwarpal SOC dashboard: decision counters, decision mix, live decision feed, agent trust, audit integrity" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-dark.png">
+    <img src="docs/assets/dashboard.png" alt="Dwarpal SOC dashboard: decision KPIs and latency, activity timeline, threats by OWASP and ATLAS id, agent-to-action-to-decision flow, live decision feed" width="900">
+  </picture>
 </p>
-<p align="center"><sub>Captured during a scripted attack loop, so most agents' trust has been driven down on purpose.</sub></p>
+<p align="center"><sub>Light and dark themes follow your system (or <code>?theme=light|dark</code>). Captured during a scripted attack loop.</sub></p>
 
 | Panel | What it shows |
 |---|---|
-| **Overview** | Calls, allowed, monitored, step-up, blocked, sealed values and tripwires, with live count-up |
-| **Decision mix** | The share of each outcome at a glance |
-| **Live decisions** | Server-sent event stream with filters; open any row for the run, data class, whether it ran, the counterfactual, policy ids and who a delegated call was made for |
-| **Agent trust** | Adaptive per-agent trust, falling on step-ups and blocks and recovering slowly |
-| **Audit integrity** | One click verifies the hash chain, every Ed25519 signature, the signed head and replays every decision |
-| **Recent runs** | Clean, exposed (read untrusted content) or locked (tripwire fired) |
-| **Tripwire alert** | A banner the moment a decoy secret is used |
-| **Policy** | View the live policy and hot-reload it; every reload is itself an audit record |
+| **KPIs** | Calls (with a sparkline), blocked share, step-ups, monitored, sealed values and tripwires, and p50 / p99 decision latency |
+| **Activity** | Decisions over the last five minutes, stacked by outcome |
+| **Threats detected** | The OWASP LLM, OWASP Agentic and MITRE ATLAS categories behind every non-allowed call, ranked |
+| **Decision flow** | A flow diagram from agent to action (read, write, egress) to decision: where risky traffic comes from and where it ends |
+| **Live decisions** | Server-sent event stream with outcome filters and search by agent, tool or run |
+| **Forensic drawer** | Click any decision: the reason, what would change it, next step, each risk signal and its score, taxonomy, policy ids, run, resource, data class, trust, decision time, and its place in the signed hash chain. Every decision has a shareable link (`#d-<seq>`) |
+| **Audit integrity** | Hash chain, Ed25519 signatures, signed head and a replay of every decision, re-checked every 15 seconds; status always visible in the top bar |
+| **Agent trust · Recent runs** | Adaptive trust per agent; runs marked clean, exposed or locked |
+| **Tripwire alert · Policy** | A banner the moment a decoy secret is used; the live policy in a side panel, with hot reload |
 
 ## See it in 60 seconds
 
@@ -444,8 +448,9 @@ dwarpal policy preview FILE [--log LOG] [--last N] [--fail-on-change]
 
 ## Bonus features claimed
 
-1. **Real-time SOC dashboard** (`/dashboard`): live decision feed over server-sent events, per-agent trust, tripwire
-   alerts, sealed-value and decision counters, policy viewer and reload, one-click audit verification with replay.
+1. **Real-time SOC dashboard** (`/dashboard`): live decision feed over server-sent events, agent → action → decision
+   flow, threats by OWASP / ATLAS id, activity timeline, latency, a forensic drawer for every decision, per-agent
+   trust, tripwire alerts, policy viewer and reload, and continuous audit verification with replay.
 2. **Adaptive Trust**: per-run trust (drops on injected content, 0 after a tripwire) and per-agent trust (drops on
    step-ups and blocks, recovers slowly, capped so history alone never escalates a clean call past `MONITOR`).
 
