@@ -8,6 +8,8 @@
   dwarpal explain LOG SEQ               the full explanation of one decision
   dwarpal policy check [FILE]           validate a policy file without loading it into a broker
   dwarpal policy preview FILE [--log]   replay recent decisions under a candidate policy; show what would change
+  dwarpal approver-key FILE             create (or show) an approver key; prints the public key for the broker
+  dwarpal approve-tool TOOL DIGEST      sign an approval of a changed tool definition (--key, --approver)
 """
 
 from __future__ import annotations
@@ -134,6 +136,36 @@ def _policy_preview(a) -> int:
     return 1 if a.fail_on_change and report["changed"] else 0
 
 
+def _approver_key(a) -> int:
+    from .audit import kid_of, load_or_create_key, pub_raw
+
+    raw = pub_raw(load_or_create_key(a.file))
+    print(f"approver key {a.file} (kid {kid_of(raw)})")
+    print(f"give the broker its public key: DWARPAL_APPROVER_PUBKEYS={raw.hex()}")
+    return 0
+
+
+def _approve_tool(a) -> int:
+    import os
+
+    from . import toolapproval
+    from .audit import load_or_create_key
+
+    path = a.approvals or os.environ.get("DWARPAL_TOOL_APPROVALS")
+    if not path:
+        print("APPROVE FAILED: give --approvals or set DWARPAL_TOOL_APPROVALS", file=sys.stderr)
+        return 2
+    if not os.path.exists(a.key):
+        print(f"APPROVE FAILED: no approver key at {a.key} (create one with: dwarpal approver-key {a.key})",
+              file=sys.stderr)
+        return 2
+    approval = toolapproval.sign_approval(load_or_create_key(a.key), a.tool, a.digest, a.approver)
+    toolapproval.append(path, approval)
+    print(f"approved {a.tool} definition {a.digest} as {a.approver} (key {approval['kid']}); "
+          f"the broker picks it up at its next tool check")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser("dwarpal", description="Dwarpal zero-trust broker for AI agent tool calls")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -182,6 +214,15 @@ def main(argv: list[str] | None = None) -> int:
     pv.add_argument("--json", action="store_true")
     pv.add_argument("--fail-on-change", action="store_true", help="exit 1 if any decision would change (for CI)")
 
+    ak = sub.add_parser("approver-key", help="create or show an approver key for tool re-approval")
+    ak.add_argument("file")
+    at = sub.add_parser("approve-tool", help="sign an approval of a changed tool definition")
+    at.add_argument("tool")
+    at.add_argument("digest", help="the definition digest from the broker's block event")
+    at.add_argument("--key", required=True, help="approver private key file")
+    at.add_argument("--approver", required=True, help="who is approving (recorded in the audit log)")
+    at.add_argument("--approvals", help="approvals file (default: $DWARPAL_TOOL_APPROVALS)")
+
     a = p.parse_args(argv)
     if a.cmd == "serve":
         from .server import serve
@@ -200,6 +241,10 @@ def main(argv: list[str] | None = None) -> int:
         return _view(a)
     if a.cmd == "explain":
         return _explain(a)
+    if a.cmd == "approver-key":
+        return _approver_key(a)
+    if a.cmd == "approve-tool":
+        return _approve_tool(a)
     if a.cmd == "policy":
         return _policy_preview(a) if a.pcmd == "preview" else _policy_check(a)
     return 2

@@ -365,6 +365,10 @@ eliminated. The full list is in the threat model.
 | `DWARPAL_DASHBOARD` / `DWARPAL_DASHBOARD_TOKEN` | `1` / unset | SOC dashboard on `/dashboard`; optional `?token=` |
 | `DWARPAL_DECIDE_BUDGET` | `8` | Seconds before the per-tool fail mode applies |
 | `DWARPAL_TOOL_RECHECK` | `30` | Seconds between re-reads of the upstream tool list for pinned-definition checks (`0`: only on `tools/list`) |
+| `DWARPAL_TOOL_APPROVALS` | unset | File of signed approvals for changed tool definitions (`dwarpal approve-tool TOOL DIGEST --key K --approver NAME`). A changed tool stays blocked until an approval of its exact new digest, signed by a trusted approver key, appears here |
+| `DWARPAL_APPROVER_PUBKEYS` / `DWARPAL_APPROVER_PUBKEY_FILE` | unset | Hex Ed25519 public keys allowed to approve changed tools (create one with `dwarpal approver-key FILE`). The broker's own audit key is never accepted |
+| `DWARPAL_METRICS` | `1` | Serve Prometheus metrics at `/metrics` |
+| `DWARPAL_METRICS_TOKEN` | dashboard token | If set, `/metrics` requires `Authorization: Bearer <token>` |
 
 No agent token, id, recipient or attack string is hard-coded: identities come from the catalogue, the policy names
 only catalogue tools and classes, and detectors describe behaviour classes.

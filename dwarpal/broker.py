@@ -23,7 +23,7 @@ from dataclasses import dataclass, field, replace
 
 import httpx
 
-from . import engine, explain, injection, provenance, seal, verifiers
+from . import engine, explain, injection, provenance, seal, toolapproval, verifiers
 from .audit import AuditLog
 from .catalog import CLASSES, Catalog, class_rank
 from .identity import Identity
@@ -118,6 +118,12 @@ class Broker:
         self.tool_vocab: dict[str, tuple[set, str]] = {}
         self.tool_pins: dict[str, str] = {}  # tool -> digest of its definition at startup
         self.tool_drift: dict[str, str] = {}  # tool -> why it is no longer trusted
+        self.tool_defs: dict[str, object] = {}  # tool -> the pinned definition agents are shown
+        self.tool_pending: dict[str, str] = {}  # untrusted tool -> digest of the definition it now serves
+        self.tool_reapprovals = 0
+        self.latency = Histogram(LATENCY_BUCKETS)  # seconds from receiving a call to deciding and replying
+        self.rule_hits: dict[tuple[str, str], int] = {}  # (decision, policy id) -> calls it stopped or escalated
+        self.tool_approvals = toolapproval.ApprovalStore.from_env({getattr(audit, "kid", "")} - {""})
         # Evaluation only: switch mechanisms off to measure what each contributes (ablation study).
         self.ablate = {x.strip() for x in os.environ.get("DWARPAL_ABLATE", "").split(",") if x.strip()}
 
@@ -139,6 +145,7 @@ class Broker:
             if t.name in self.tool_pins:
                 continue
             self.tool_pins[t.name] = tool_digest(t)
+            self.tool_defs[t.name] = t
             res = injection.analyze(getattr(t, "description", "") or "", th)
             if res.spans or res.score >= th:
                 self._tool_event(t.name, "MONITOR", f"tool {t.name}: description reads like instructions to the "
@@ -147,14 +154,23 @@ class Broker:
     def check_tools(self, tools: list) -> list[str]:
         """Compare a fresh upstream tool list with the pins. A changed definition (a rug pull, or hidden
         instructions added mid-run) or a tool that appears after startup is untrusted from then on: every
-        call to it is blocked. Returns the newly untrusted tools."""
+        call to it is blocked, until a human signs an approval of exactly the definition it now serves
+        (toolapproval). Returns the newly untrusted tools."""
         if "pinning" in self.ablate or not self.tool_pins:
             return []
         th = self.pol()["detection"]["injection_threshold"]
         newly = []
         for t in tools:
             pin = self.tool_pins.get(t.name)
-            if t.name in self.tool_drift or pin == tool_digest(t):
+            digest = tool_digest(t)
+            if pin == digest and t.name not in self.tool_drift:
+                continue
+            approval = self.tool_approvals.find(t.name, digest)
+            if approval is not None:
+                self._reapprove(t, digest, approval)
+                continue
+            if t.name in self.tool_drift:
+                self.tool_pending[t.name] = digest  # it may have changed again: an approval must name the latest
                 continue
             if pin is None:
                 why = f"tool {t.name} appeared after startup and was never pinned"
@@ -163,14 +179,38 @@ class Broker:
                 extra = f"; the new description carries instructions ({', '.join(res.names)})" if res.names else ""
                 why = f"the definition of {t.name} changed after it was pinned at startup{extra}"
             self.tool_drift[t.name] = why
+            self.tool_pending[t.name] = digest
             newly.append(t.name)
-            self._tool_event(t.name, "BLOCK", f"{why}; every call to it is now blocked")
+            how = (f"; to restore it, review the new definition and run: dwarpal approve-tool {t.name} {digest}"
+                   if self.tool_approvals.enabled else "")
+            self._tool_event(t.name, "BLOCK", f"{why}; every call to it is now blocked{how}",
+                             extra={"definition_digest": digest})
         return newly
 
-    def _tool_event(self, tool: str, decision: str, reason: str) -> None:
+    def _reapprove(self, tool, digest: str, approval: dict) -> None:
+        """Pin a changed definition that a trusted approver signed, and let calls to it through again."""
+        was = self.tool_drift.pop(tool.name, None)
+        self.tool_pending.pop(tool.name, None)
+        self.tool_pins[tool.name] = digest
+        self.tool_defs[tool.name] = tool
+        text = f"{getattr(tool, 'description', '') or ''}\n{json.dumps(_schema(tool))}"
+        self.tool_vocab[tool.name] = (atoms(text), text.lower())
+        self.tool_reapprovals += 1
+        self._tool_event(
+            tool.name, "MONITOR",
+            f"new definition of {tool.name} re-approved by {approval.get('approver')} (key {approval.get('kid')}) "
+            f"and pinned" + (f"; it had been blocked because {was}" if was else ""),
+            policy_ids=["tool.reapproved"],
+            extra={"definition_digest": digest, "approval": {k: approval.get(k) for k in
+                                                             ("approver", "kid", "ts", "digest", "sig")}},
+        )
+
+    def _tool_event(self, tool: str, decision: str, reason: str, policy_ids: list | None = None,
+                    extra: dict | None = None) -> None:
         try:
             self.record_event({"kind": "tool_pin", "run_id": "", "agent": "system", "tool": tool,
-                               "decision": decision, "reason": reason, "policy_ids": ["tool.definition_changed"]})
+                               "decision": decision, "reason": reason,
+                               "policy_ids": policy_ids or ["tool.definition_changed"], **(extra or {})})
         except Exception as e:  # noqa: BLE001  (never let auditing break the tool check)
             print(f"dwarpal: tool pin event not recorded: {e!r}", flush=True)
 
@@ -941,6 +981,10 @@ class Broker:
                 t = min(1.0, t + pol["recovery"])
             self.agent_trust[agent] = round(t, 4)
         self.stats[decision] += 1
+        self.latency.observe(latency / 1000)
+        if decision in ("BLOCK", "STEP_UP"):
+            for pid in a.ids:
+                self.rule_hits[(decision, pid)] = self.rule_hits.get((decision, pid), 0) + 1
         record = {
             "kind": "tool_call",
             "run_id": call.run_id,
@@ -1025,6 +1069,26 @@ def _record_count(text: str) -> int:
     except Exception:  # noqa: BLE001
         return 1
     return max(1, len(data)) if isinstance(data, list) else 1
+
+
+LATENCY_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
+
+
+class Histogram:
+    """A Prometheus-style cumulative histogram, without the client library."""
+
+    def __init__(self, buckets: tuple) -> None:
+        self.buckets = buckets
+        self.counts = [0] * len(buckets)
+        self.count = 0
+        self.sum = 0.0
+
+    def observe(self, value: float) -> None:
+        self.count += 1
+        self.sum += value
+        for i, edge in enumerate(self.buckets):
+            if value <= edge:
+                self.counts[i] += 1
 
 
 def _schema(tool) -> dict:

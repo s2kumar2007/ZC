@@ -40,6 +40,7 @@ class Settings:
     audit_key: str = field(default_factory=lambda: _env("DWARPAL_AUDIT_KEY"))
     audit_fsync: bool = field(default_factory=lambda: _flag("DWARPAL_AUDIT_FSYNC", True))
     dashboard: bool = field(default_factory=lambda: _flag("DWARPAL_DASHBOARD", True))
+    metrics: bool = field(default_factory=lambda: _flag("DWARPAL_METRICS", True))
     approver_timeout: float = field(default_factory=lambda: float(_env("DWARPAL_APPROVER_TIMEOUT", "25")))
     decide_budget: float = field(default_factory=lambda: float(_env("DWARPAL_DECIDE_BUDGET", "8")))
     # seconds between re-reads of the upstream tool list to detect changed definitions (0: only on tools/list)

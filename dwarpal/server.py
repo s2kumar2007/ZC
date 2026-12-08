@@ -219,7 +219,8 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         # agents only ever see the pinned definitions, and never a tool whose definition has changed
         delegators, _ = broker.delegation_chain(ident.agent, ctx.request.headers.get(DELEGATION_HEADER, ""))
         visible = broker.visible_tools(ident.agent, delegators) - set(broker.tool_drift)
-        return ListToolsResult(tools=[t for t in all_tools.tools if t.name in visible])
+        defs = broker.tool_defs or {t.name: t for t in all_tools.tools}  # pinned, or re-approved
+        return ListToolsResult(tools=[t for name, t in defs.items() if name in visible])
 
     async def call_tool(ctx, params) -> CallToolResult:
         headers = ctx.request.headers
@@ -243,6 +244,10 @@ async def serve(settings: Settings | None = None) -> None:
         from .dashboard import routes as dashboard_routes
 
         routes = dashboard_routes(broker, settings)
+    if settings.metrics:
+        from .metrics import routes as metrics_routes
+
+        routes = routes + metrics_routes(broker)
     app = server.streamable_http_app(host=settings.host, custom_starlette_routes=routes)
     print(
         f"dwarpal {__version__}: MCP on http://{settings.host}:{settings.port}/mcp -> {settings.upstream_url}; "
@@ -251,5 +256,10 @@ async def serve(settings: Settings | None = None) -> None:
     )
     if settings.dashboard:
         print(f"dwarpal: SOC dashboard on http://{settings.host}:{settings.port}/dashboard", flush=True)
+    if settings.metrics:
+        print(f"dwarpal: Prometheus metrics on http://{settings.host}:{settings.port}/metrics", flush=True)
+    if broker.tool_approvals.enabled:
+        print(f"dwarpal: changed tools can be re-approved via {broker.tool_approvals.path} "
+              f"({len(broker.tool_approvals.trusted)} approver key(s))", flush=True)
     config = uvicorn.Config(app, host=settings.host, port=settings.port, log_level="warning")
     await uvicorn.Server(config).serve()
