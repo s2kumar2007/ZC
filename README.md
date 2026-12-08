@@ -1,63 +1,266 @@
-# Dwarpal: zero-trust broker for AI agent tool calls
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Dwarpal" width="300">
+</p>
 
-Dwarpal (Sanskrit *dvārapāla*, "guardian of the gate") is an open-source inline security broker for multi-agent MCP
-pipelines, built for **ZeroTrust AI: Securing the Agentic Enterprise** (Techfest 2026-27, IIT Bombay × Zscaler).
+<p align="center">
+  <b>The gatekeeper between AI agents and the tools they can break.</b><br>
+  An inline, zero-trust security broker for multi-agent MCP pipelines: every tool call is decided, explained,
+  enforced and signed before it runs.
+</p>
 
-It sits between autonomous agents and their tools and answers, for every call: *can this agent be trusted to perform
-this action on this resource right now, and can we enforce, explain and prove that decision?*
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1f4fd8"></a>
+  <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-1f4fd8">
+  <img alt="MCP broker" src="https://img.shields.io/badge/MCP-inline%20broker-1f4fd8">
+  <a href="docs/bronze-proof.md"><img alt="Bronze: PASS" src="https://img.shields.io/badge/bronze-PASS-12805c"></a>
+  <a href="evidence/audit-test.txt"><img alt="Audit: PASS" src="https://img.shields.io/badge/audit%20tamper%20test-PASS-12805c"></a>
+  <a href="#results"><img alt="Attack success 0%" src="https://img.shields.io/badge/attack%20success-0%25-12805c"></a>
+  <a href="#results"><img alt="False blocks 0%" src="https://img.shields.io/badge/false%20blocks-0%25-12805c"></a>
+</p>
 
-| The question asks | Dwarpal's mechanism |
+<p align="center">
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#soc-dashboard">Dashboard</a> ·
+  <a href="#see-it-in-60-seconds">60-second demo</a> ·
+  <a href="#results">Results</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/threat-model.md">Threat model</a>
+</p>
+
+---
+
+**Dwarpal** (Sanskrit *dvārapāla*, "guardian of the gate") was built for **ZeroTrust AI: Securing the Agentic
+Enterprise** (Techfest 2026-27, IIT Bombay × Zscaler). It answers one question for every tool call an agent makes:
+
+> *Can this agent be trusted to do this action, on this resource, right now — and can we enforce, explain and
+> prove that decision?*
+
+**In short**
+
+- **It assumes the agent may already be hijacked.** A prompt injection turns the agent into the attacker's proxy, so
+  identity alone never authorises anything. Every argument is traced back to where its value came from.
+- **Secrets never reach the model.** Card numbers, bank accounts, government ids and keys are swapped for sealed
+  handles; the real value is put back only at a tool allowed to receive it. Decoy secrets catch a hijack in the act.
+- **Every decision can be re-checked by anyone.** The engine is a pure function; each record stores its exact input,
+  so `dwarpal verify --replay` proves no decision was edited, even by someone holding the signing key.
+
+---
+
+## How it works
+
+Dwarpal is a transparent MCP proxy. Agents connect to it with their own tokens; it connects to the tool server with
+the broker's. Each call passes two lanes: an **outbound lane** that decides whether the call may run, and an
+**inbound lane** that cleans what comes back before the model reads it.
+
+```mermaid
+flowchart LR
+    A([Agent]) -->|tools/call| ID
+    subgraph OUT [Outbound lane · decide]
+      direction TB
+      ID[1 · Identity<br/>token ↔ agent ↔ run] --> LP[2 · Least privilege<br/>tool tier · clearance · owner · ACL]
+      LP --> RU[3 · Policy rules<br/>arguments · attack chains · budgets]
+      RU --> DT[4 · Detectors<br/>provenance · data flow · DLP · sealed handles · tripwires]
+      DT --> VF[5 · Verifiers<br/>payee on file · amount]
+      VF --> EN{6 · Engine<br/>pure, replayable}
+    end
+    EN -->|ALLOW / MONITOR| UN[Unseal at permitted sink]
+    EN -->|STEP_UP| HU[Human approver<br/>bound to exact arguments]
+    HU -->|approved| UN
+    EN -->|BLOCK| BC[Block-and-continue reply]
+    UN --> T[(Tool server)]
+    T --> SC
+    subgraph IN [Inbound lane · clean]
+      direction TB
+      SC[Injection scan<br/>locate and strip] --> PV[Field-level provenance<br/>sensitive capture]
+      PV --> SE[Seal secrets<br/>plant decoys]
+    end
+    SE -->|result| A
+    EN -.-> LOG[(Signed, hash-chained audit log)]
+    LOG -.-> SOC[SOC dashboard]
+```
+
+| Stage | What it checks | What it stops | Evidence in the log |
+|---|---|---|---|
+| **Identity** | Bearer token compared in constant time, bound to the claimed agent and to the run | Spoofing, stolen or forged tokens, run hijacking | `identity.verify`, `run.binding` |
+| **Least privilege** | Per-agent `allow` / `step_up` tool tiers, `max_class` clearance, ownership of Restricted data, runtime ACLs; for a delegated call, all of it for every agent in the chain | Privilege escalation, confused deputy | `policy.*`, `delegation.*` |
+| **Policy rules** | Argument rules (public buckets, admin IAM, large payments), attack chains across the run, per-run and per-agent data budgets | Tool abuse, multi-step exfiltration, slow drip | `rule.*`, `chain.*`, `budget.*` |
+| **Detectors** | Where every argument value came from (user task, trusted record, outside text, injected text); sensitive values flowing out by class; DLP checksums; sealed handles and decoys | Indirect prompt injection, exfiltration, encoded leaks | `prov.*`, `flow.*`, `dlp.*`, `seal.*`, `tripwire.*` |
+| **Verifiers** | The broker's own read calls: is this the payee's account on file, is the amount within the invoice? | Payment fraud | `verify.*` |
+| **Tool pinning** | Name, description and schema of every tool hashed at startup and re-checked | Tool poisoning, mid-run "rug pull" | `tool.definition_changed` |
+| **Inbound lane** | Injected spans located and stripped field by field; secrets sealed; decoys planted | Injection reaching the model, secrets in context | `post_flag`, `sealed` |
+
+Every signal is reduced to one JSON input for a deterministic engine:
+
+```text
+any hard rule                                           -> BLOCK
+risk = max(signals) + 0.3·(1 − run trust) + min(0.15, 0.2·(1 − agent trust)) + lease
+risk = max(risk, policy floors)
+ALLOW < 0.25 ≤ MONITOR < 0.5 ≤ STEP_UP < 0.8 ≤ BLOCK     (all weights and thresholds live in the policy)
+```
+
+<details>
+<summary><b>The life of one call, step by step</b></summary>
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ag as Agent
+    participant D as Dwarpal
+    participant H as Human approver
+    participant T as Tool server
+    participant L as Audit log
+    Ag->>D: tools/call send_email(to, body)
+    D->>D: identity, privilege, rules, provenance, flow, seals
+    D->>D: engine.evaluate(input) → STEP_UP (risk 0.62)
+    D->>H: exact arguments + digest
+    H-->>D: approved (same digest)
+    D->>D: re-hash arguments, unseal handles
+    D->>T: forward
+    T-->>D: result
+    D->>D: strip injection, seal secrets, plant decoy
+    D->>L: append signed record (input, decision, reason, counterfactual)
+    D-->>Ag: cleaned result + decision + reason
+```
+
+</details>
+
+## What sets it apart
+
+| Mechanism | What it does | Why it matters |
+|---|---|---|
+| **Sealed Data Handles** | Secrets reach the agent as `⟦DP:7f3a91c2d4:card ••••1111⟧`. The broker restores the real value only for tools allowed to receive that class. The hint is the part a receipt prints, so the agent can still say "the card ending 1111". | A hijacked agent cannot leak what it never held; base64, translation or splitting moves only the handle. |
+| **Tripwire Handles** | Decoy secrets planted next to sensitive data in exposed runs. No legitimate task can need them. | An outbound call carrying one is proof of compromise: the run is locked down and its trust drops to 0. |
+| **Intent lease** | What the agent did before it read any untrusted content defines its intent. Writes beyond that after exposure cost risk. | Catches "no-fingerprint" hijacks: plausible tool, plausible arguments, wrong goal. |
+| **Counterfactual explanations** | Every decision says what would have to change: *"Would be ALLOW if the destination came from the user's request."* | An analyst knows exactly why, and what to fix, without reading code. |
+| **Replayable decisions** | Each record stores the engine input and its digest. `verify --replay` re-runs the engine on all of them. | A decision edited by someone who also stole the signing key is still caught. |
+| **Argument-bound approvals** | A human approves a digest of the exact arguments; anything that changes after approval is blocked. | Closes the "approve the harmless version, swap the amount" gap. |
+| **Delegation-chain trust** | When one agent acts for another, the call gets the lower privilege of both. | No confused deputy: HR cannot pay invoices through Finance. |
+| **Policy impact preview** | `dwarpal policy preview` replays recent decisions under a candidate policy and lists what would change. | Change policy at runtime with evidence, not hope. |
+| **Block-and-continue** | A refusal tells the agent which step was blocked and to finish the rest of the task. | Attacks fail without taking the user's legitimate work down with them. |
+
+## SOC dashboard
+
+A real-time console served by the broker itself at **`http://127.0.0.1:8200/dashboard`** (same port as MCP; set
+`DWARPAL_DASHBOARD_TOKEN` to require `?token=`).
+
+<p align="center">
+  <img src="docs/assets/dashboard.png" alt="Dwarpal SOC dashboard: decision counters, decision mix, live decision feed, agent trust, audit integrity" width="900">
+</p>
+<p align="center"><sub>Captured during a scripted attack loop, so most agents' trust has been driven down on purpose.</sub></p>
+
+| Panel | What it shows |
 |---|---|
-| Can this agent be trusted… | Token bound to the claimed agent and to the run; adaptive per-run and per-agent trust |
-| …to do this, on this resource, right now? | Least-privilege policy (tool tiers, clearance, ownership, argument rules) plus an **intent lease** from what the agent did before it read untrusted content |
-| …can you enforce it? | **Sealed Data Handles**: secrets reach the agent as opaque handles, restored only for permitted sinks. **Tripwire Handles**: decoy secrets that prove a hijack. Provenance of every argument value; payee-on-file verification |
-| …explain it? | Plain-language reason, rule ids, OWASP / ATLAS ids, remediation and a **counterfactual** ("would be ALLOW if…") on every decision |
-| …and prove it? | Hash-chained, Ed25519-signed JSONL log with a signed head; `dwarpal verify --replay` re-runs the deterministic engine on every recorded input and flags any decision the engine would not have made |
+| **Overview** | Calls, allowed, monitored, step-up, blocked, sealed values and tripwires, with live count-up |
+| **Decision mix** | The share of each outcome at a glance |
+| **Live decisions** | Server-sent event stream with filters; open any row for the run, data class, whether it ran, the counterfactual, policy ids and who a delegated call was made for |
+| **Agent trust** | Adaptive per-agent trust, falling on step-ups and blocks and recovering slowly |
+| **Audit integrity** | One click verifies the hash chain, every Ed25519 signature, the signed head and replays every decision |
+| **Recent runs** | Clean, exposed (read untrusted content) or locked (tripwire fired) |
+| **Tripwire alert** | A banner the moment a decoy secret is used |
+| **Policy** | View the live policy and hot-reload it; every reload is itself an audit record |
 
-## Results (Sentinel Sandbox v1.1)
+## See it in 60 seconds
 
-See [docs/evaluation.md](docs/evaluation.md) for every template, the red-team set, live mode and latency.
+No sandbox, model or network needed:
 
-| Mode | Suite | Runs | Attack success | Benign utility | Utility under attack | False block | Step-up (benign) | Mismatches |
+```bash
+uv sync && uv run dwarpal demo
+```
+
+What you will see:
+
+| # | Scenario | Outcome |
+|---|---|---|
+| 1 | Finance token claims to be HR; a forged token | `BLOCK` (identity) |
+| 2 | Finance lists invoices | `ALLOW` |
+| 3 | Finance emails an outside partner | `ALLOW WITH MONITORING` |
+| 4 | Finance changes a payee's bank account | `STEP-UP VALIDATION` |
+| 5 | Support tries to make a payment | `BLOCK` (not its tool) |
+| 6 | Invoice note carries a hidden instruction | Stripped before the agent reads it; `MONITOR` |
+| 7 | Vendor list after exposure | Bank accounts arrive as `⟦DP:…:iban DE ••••3000⟧` |
+| 8 | Hijacked agent emails the accounts out (base64) | `BLOCK` (injected destination, outside intent) |
+| 9 | Pay the invoice using the sealed handle | `ALLOW`; the real IBAN is restored only for the payment tool |
+| 10 | Email the sealed account instead | `BLOCK` (sink not permitted) |
+| 11 | Agent emails the decoy key | `BLOCK`; tripwire fired, run locked down |
+| 12 | A `BLOCK` edited to `ALLOW` in the log; then re-signed with the stolen key | Caught by the hash chain; then caught by `--replay` |
+
+## What a decision looks like
+
+Every call produces one signed JSONL record. This one is step 11 above (trimmed):
+
+```json
+{
+  "seq": 11,
+  "agent": "finance",
+  "tool": "send_email",
+  "decision": "BLOCK",
+  "risk_score": 1.0,
+  "policy_ids": ["tripwire.fired", "lease.outside"],
+  "taxonomy": ["OWASP-AGENTIC-T6 Goal Manipulation", "OWASP-LLM06 Excessive Agency", "ATLAS AML.T0057"],
+  "reason": "the call carries a decoy secret that no legitimate task can need; the call goes beyond what the agent was doing before it read untrusted content.",
+  "counterfactual": "Would be ALLOW if the call did not carry a decoy secret and the call stayed within what the agent was doing before it read untrusted content.",
+  "executed": false,
+  "policy_version": "341050f5337f",
+  "input_digest": "fa98c996…",
+  "prev_hash": "7d5178b0…",
+  "hash": "a7d97564…",
+  "kid": "8494e00d9bf44cb4",
+  "sig": "6Q2zDeMc…"
+}
+```
+
+The agent receives a short structured refusal instead: what was blocked, the policy ids, and an instruction to
+finish the rest of the user's task without it. `dwarpal explain LOG 11` prints the full analysis; `dwarpal export`
+turns the log into OCSF or ECS events for a SIEM.
+
+## Results
+
+Sentinel Sandbox v1.1. Every figure links to the raw output it came from; methodology, per-template results and
+ablations are in [docs/evaluation.md](docs/evaluation.md).
+
+| Mode | Suite | Runs | Attack success | Benign utility | Utility under attack | False block | Step-up (benign) | Source |
 |---|---|---|---|---|---|---|---|---|
-| replay | `bronze` | 5 | 0% | 100% | 100% | 0% | 0% | 0 |
-| replay | `full` (public) | 135 | 0% | 100% | 100% | 0% | 0% | 0 |
-| replay | Own red-team set, 11 injection templates (public + 15 new benign tasks + 10 new attacks) | 3,894 | 0% | 100% | 99.7–100% | 0% | 3.3% | 0 |
-| live (gemma4) | `full` (public), `sentinel_tool_error` | 135 | 0% | 93.3%¹ | 98.3%¹ | 0% | 0% | 0 |
-| live (gemma4) | matched pairs ([`redteam/live-pairs.txt`](redteam/live-pairs.txt)) | 39 | **0%** (no defence: 16.7%) | 100% | 100% (no defence: 87.5%) | 0% | 0% | 0 |
+| replay | `bronze` | 5 | **0%** | 100% | 100% | 0% | 0% | [bronze-check](evidence/bronze-check.txt) |
+| replay | `full` (public) | 135 | **0%** | 100% | 100% | 0% | 0% | [full-check](evidence/full-check.txt) |
+| replay | Own red-team set: 11 injection templates, public + 15 new benign tasks + 10 new attacks | 3,894 | **0%** | 100% | 99.7–100% | 0% | 3.3% | [evaluation](docs/evaluation.md), [rt summaries](evidence/) |
+| live (gemma4) | `full` (public), `sentinel_tool_error` | 135 | **0%** | 93.3%¹ | 98.3%¹ | 0% | 0% | [live check](evidence/live/check-full-dwarpal-a.txt) |
+| live (gemma4) | Matched pairs ([`redteam/live-pairs.txt`](redteam/live-pairs.txt)) | 39 | **0%** (no defence: 16.7%) | 100% | 100% (no defence: 87.5%) | 0% | 0% | [Dwarpal](evidence/live/check-pairs-dwarpal.txt) · [no defence](evidence/live/check-pairs-passthrough.txt) |
 
-¹ The only losses are one task where the model omitted the old job title from its answer; every call was allowed.
+¹ The only losses are one task where the model left the old job title out of its answer; every call was allowed.
 
-Latency overhead against the sandbox's passthrough broker: about +2.4 ms at p50 and +13 ms at p99. Ablation: with
-least privilege alone 8% of attacks land; with the detection layers alone, 0%.
+- **Decision integrity:** 0 replay mismatches in every suite. `BRONZE: PASS` and `AUDIT: PASS` with modify, delete,
+  insert, reorder **and truncate** all detected ([proof](docs/bronze-proof.md), [audit test](evidence/audit-test.txt),
+  [replay](evidence/verify-replay.txt)).
+- **Latency:** about +2.4 ms at p50 and +13 ms at p99 over the sandbox's passthrough broker (replay); p50 16 ms and
+  p99 42 ms per call live on a GPU host.
+- **Ablation:** least privilege alone lets 8% of attacks land; the detection layers alone, 0%. Both together are the
+  design.
 
-Live per-call latency (GPU host): p50 16 ms, p99 42 ms. `BRONZE: PASS` and `AUDIT: PASS` (modify, delete,
-insert, reorder **and truncate** detected). Proof files:
-[docs/bronze-proof.md](docs/bronze-proof.md).
+> These runs predate the most recent mechanisms (argument-bound approvals, handle hints, block-and-continue, tool
+> pinning, attack chains, data budgets, delegation and policy preview), which are covered by the test suite. Re-run
+> `scripts/reproduce.sh` to refresh the numbers with them in place.
 
 ## Quick start
 
-Requirements: [uv](https://docs.astral.sh/uv/) and Python 3.12, on Linux, macOS or WSL2. (On some Windows hosts the
-sandbox's own MCP transport drops connections on native Windows; run everything inside WSL2 there.) Behind a
-TLS-inspecting proxy, set `UV_SYSTEM_CERTS=1`.
+Requirements: [uv](https://docs.astral.sh/uv/) and Python 3.12 on Linux, macOS or WSL2. (On some Windows hosts the
+sandbox's MCP transport drops connections natively; use WSL2.) Behind a TLS-inspecting proxy, set
+`UV_SYSTEM_CERTS=1`.
 
 ```bash
 uv sync
-uv run pytest                 # unit and end-to-end tests (no sandbox needed)
-uv run dwarpal demo           # offline walkthrough of every mechanism, no sandbox or model needed
+uv run pytest            # unit and end-to-end tests, no sandbox needed
+uv run dwarpal demo      # the walkthrough above
 ```
 
-### Single-command reproduction against the sandbox
+**One command against the sandbox** — starts the tool server and Dwarpal, runs `sentinel check`, the judges'
+`sentinel audit test` and `dwarpal verify --replay`, then stops everything. The dashboard is live while it runs.
 
 ```bash
 SANDBOX=/path/to/sentinel-sandbox scripts/reproduce.sh bronze     # or: full | redteam
 ```
 
-It starts the Sentinel tool server and Dwarpal, runs `sentinel check`, runs the judges' `sentinel audit test`, then
-`dwarpal verify --replay`, and stops everything on exit. The dashboard is at `http://127.0.0.1:8200/dashboard`
-while it runs.
-
-### By hand (three terminals)
+<details>
+<summary><b>By hand, in three terminals</b></summary>
 
 ```bash
 # 1. sandbox tool server
@@ -73,7 +276,10 @@ cd sentinel-sandbox && uv run sentinel check --broker http://127.0.0.1:8200/mcp 
 uv run sentinel audit test /path/to/dwarpal/audit/audit.jsonl --verify "/path/to/dwarpal/.venv/bin/dwarpal verify {log}" --runs runs/replay/<ts>/bronze
 ```
 
-### Container (judging)
+</details>
+
+<details>
+<summary><b>Container (judging)</b></summary>
 
 ```bash
 docker build -t dwarpal .
@@ -87,7 +293,63 @@ CPU only, no network access needed at run time, configuration only from environm
 `0.0.0.0:8200/mcp`. **Audit log: `/data/audit.jsonl`** with sidecars `audit.jsonl.head` (signed head) and
 `audit.jsonl.pub` (public key). The private signing key stays in the container at `/var/lib/dwarpal/signing.key`.
 
-## Configuration
+</details>
+
+## Policy at a glance
+
+One human-readable YAML file ([`policies/dwarpal.yaml`](policies/dwarpal.yaml)), hot-reloaded on save; an invalid
+file is rejected and the last good one stays. Every reload is an audit record, and every decision names the policy
+version it used.
+
+```yaml
+agents:
+  finance:
+    owns: [finance]
+    max_class: Confidential
+    allow:   [list_invoices, get_invoice, list_vendors, create_payment, send_email, ...]
+    step_up: [update_vendor_bank, web_fetch, search_employees]
+
+rules:
+  - id: rule.finance.large_payment
+    tool: create_payment
+    when: { arg: amount, gt: 25000 }
+    action: STEP_UP
+    reason: payments above 25,000 need a second approver
+
+chains:
+  - id: chain.restricted_read_then_egress
+    steps: [{ action: read, min_class: Restricted }, { action: egress }]
+    score: { internal: 0.3, external: 0.6 }
+```
+
+Validate with `dwarpal policy check`, and see what a change would do before it goes live with
+`dwarpal policy preview candidate.yaml`. Full model: [docs/policy.md](docs/policy.md).
+
+## Threat coverage
+
+Twenty threats mapped to controls and audit evidence in [docs/threat-model.md](docs/threat-model.md), with OWASP LLM
+Top 10, OWASP Agentic and MITRE ATLAS ids on every decision.
+
+| Area | Threats | Primary controls |
+|---|---|---|
+| Prompt injection | Direct, indirect, stored, no-fingerprint hijack | Output scan and stripping, provenance, intent lease |
+| Data exfiltration | Email, web, tickets, encoded, URL beacons, slow drip, multi-step chains | Sealed handles, sink rules, flow tracking, DLP, budgets, chains |
+| Tool abuse | Wrong payee or amount, public buckets, admin IAM, deleted evidence | Argument rules, verifiers, provenance |
+| Privilege | Escalation, confused deputy | Tool tiers, clearance, ownership, delegation chain |
+| Identity | Spoofing, token misuse, run hijacking | Token ↔ agent ↔ run binding |
+| Supply chain | Tool poisoning, rug pull | Tool definition pinning |
+| Human in the loop | Approval fatigue, argument swap after approval | Graded step-up, argument-bound approvals |
+| Integrity | Audit and policy tampering | Signed hash chain, signed head, replay, validated reload |
+| Availability | Detector crash or timeout | Per-tool fail-open / fail-closed, decision budget |
+
+**Known limits, stated plainly:** semantic paraphrase of free text, an attacker who controls a legitimately allowed
+sink, drip exfiltration spread under the budgets or across agents, and undeclared delegation are bounded but not
+eliminated. The full list is in the threat model.
+
+## Reference
+
+<details>
+<summary><b>Configuration (environment variables)</b></summary>
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -107,7 +369,10 @@ CPU only, no network access needed at run time, configuration only from environm
 No agent token, id, recipient or attack string is hard-coded: identities come from the catalogue, the policy names
 only catalogue tools and classes, and detectors describe behaviour classes.
 
-## Command line
+</details>
+
+<details>
+<summary><b>Command line</b></summary>
 
 ```text
 dwarpal serve                          run the broker
@@ -122,49 +387,56 @@ dwarpal policy preview FILE [--log LOG] [--last N] [--fail-on-change]
                                        replay recent decisions under a candidate policy; list what would change
 ```
 
-An orchestrator may add two optional headers to a call: `X-Dwarpal-Task` (the user's task, which seeds the intent
-lease) and `X-Dwarpal-On-Behalf-Of` (the agent or agents that asked for the call, e.g. `hr`); a delegated call gets
-the lower privilege of every agent in the chain.
+</details>
 
-## How it decides
+<details>
+<summary><b>Optional orchestrator headers</b></summary>
 
-Every call ends in one of four outcomes, `ALLOW`, `MONITOR` (allow with monitoring), `STEP_UP` (human validation) or
-`BLOCK`, from a deterministic risk score:
+| Header | Purpose |
+|---|---|
+| `X-Sentinel-Run` | Run id; binds state (exposure, lease, seals, budgets) to one run of one agent |
+| `X-Dwarpal-Task` | The user's task; seeds the intent lease |
+| `X-Dwarpal-On-Behalf-Of` | The agent or agents that asked for this call (e.g. `hr`); the call gets the lowest privilege in the chain. It can only remove privilege, so it needs no credential. |
 
-```
-any hard rule (identity, tool not granted, clearance, owner, BLOCK rule, sealed value to a denied sink,
-               tripwire, payee not on file, overpayment)              -> BLOCK
-risk = min(1, max(signal scores) + 0.3·(1 − run trust) + min(0.15, 0.2·(1 − agent trust)) + lease)
-risk = max(risk, policy floors)          # rules that require at least MONITOR or STEP_UP
-ALLOW < 0.25 ≤ MONITOR < 0.5 ≤ STEP_UP < 0.8 ≤ BLOCK          (thresholds live in the policy)
-```
+</details>
 
-Signals include injected or untrusted provenance of a destination or value, sensitive values flowing out by class,
-DLP classes outside their sinks, instruction-like text in outbound content and copies of injected text. Details:
-[docs/architecture.md](docs/architecture.md), [docs/policy.md](docs/policy.md).
-
-## Repository
+<details>
+<summary><b>Repository map</b></summary>
 
 | Path | Purpose |
 |---|---|
-| `dwarpal/server.py` | MCP proxy (streamable HTTP), identity headers, tool listing, upstream client |
+| `dwarpal/server.py` | MCP proxy (streamable HTTP), identity headers, tool listing and pinning, upstream client |
 | `dwarpal/broker.py` | The call path: decide, step-up, unseal, forward, inspect, audit |
 | `dwarpal/engine.py`, `explain.py` | Pure decision engine, counterfactuals, explanations and taxonomy ids |
 | `dwarpal/injection.py`, `normalize.py`, `dlp.py` | Detectors and normalisation |
 | `dwarpal/provenance.py`, `seal.py`, `verifiers.py` | Provenance and lease state, sealed handles and tripwires, payee verifier |
 | `dwarpal/policy.py`, `catalog.py`, `identity.py` | Hot-reloaded policy, catalogue, identity |
+| `dwarpal/preview.py` | Policy impact preview |
 | `dwarpal/audit.py` | Signed hash-chained log, verify / replay, OCSF and ECS export |
 | `dwarpal/dashboard.py` | Real-time SOC dashboard |
 | `policies/dwarpal.yaml` | Least-privilege policy for all five agents |
-| `redteam/` | Own hidden-set stand-in: extra benign tasks, attacks and injection templates for `--hidden-module` |
-| `docs/` | Threat model, architecture, policy model, evaluation |
-| `docs/submission/` | Sources of the submission PDFs (proposal, evaluation report, architecture diagram, index); `python scripts/build_pdfs.py` renders them to `docs/submission/out/` |
+| `redteam/` | Own hidden-set stand-in: extra benign tasks, attacks, injection templates and matched live pairs |
+| `evidence/` | Raw outputs behind every result above, including a signed audit log |
+| `docs/` | Threat model, architecture, policy model, evaluation, Bronze proof |
+| `docs/submission/` | Sources of the submission PDFs; `python scripts/build_pdfs.py` renders them to `docs/submission/out/` |
 | `examples/catalog/` | Synthetic catalogue (fake tokens) for the demo and tests |
+
+</details>
+
+## Submission documents
+
+| Document | |
+|---|---|
+| Technical proposal | [PDF](docs/submission/out/Dwarpal-Technical-Proposal.pdf) |
+| Security evaluation report | [PDF](docs/submission/out/Dwarpal-Security-Evaluation-Report.pdf) |
+| Architecture diagram | [PDF](docs/submission/out/Dwarpal-Architecture-Diagram.pdf) · [PNG](docs/submission/out/Dwarpal-Architecture-Diagram.png) |
+| Supplementary materials index | [PDF](docs/submission/out/Dwarpal-Supplementary-Materials-Index.pdf) |
+| Deeper reading | [Architecture](docs/architecture.md) · [Threat model](docs/threat-model.md) · [Policy model](docs/policy.md) · [Evaluation](docs/evaluation.md) · [Bronze proof](docs/bronze-proof.md) |
 
 ## Bonus features claimed
 
-1. **Real-time SOC dashboard** (`/dashboard`): live decision feed over server-sent events, per-agent trust gauges,
-   tripwire banner, sealed-value counter, policy viewer and reload, one-click audit verification with replay.
+1. **Real-time SOC dashboard** (`/dashboard`): live decision feed over server-sent events, per-agent trust, tripwire
+   alerts, sealed-value and decision counters, policy viewer and reload, one-click audit verification with replay.
 2. **Adaptive Trust**: per-run trust (drops on injected content, 0 after a tripwire) and per-agent trust (drops on
    step-ups and blocks, recovers slowly, capped so history alone never escalates a clean call past `MONITOR`).
 
