@@ -54,11 +54,13 @@ flowchart LR
    `max_class`, ownership of Restricted resources, runtime `resource_acl` entries, then argument rules. A tool whose
    name, description or schema no longer matches the definition pinned at startup is blocked
    (`tool.definition_changed`); the upstream tool list is re-read on every `tools/list` and every
-   `DWARPAL_TOOL_RECHECK` seconds.
+   `DWARPAL_TOOL_RECHECK` seconds. A delegated call (`X-Dwarpal-On-Behalf-Of`) is checked for every agent in the
+   chain and gets the lowest privilege among them.
 3. **Detectors.** Sealed handles and decoys in the arguments; instruction-like text in write/egress content (stripped
    when the destination is internal, scored when external); provenance of every argument value (injected text,
    outside text, internal narrative, structured records, the pre-exposure lease); sensitive-value flow to the
-   destination; DLP classes outside their sinks; egress volume; lockdown after a tripwire.
+   destination; DLP classes outside their sinks; egress volume; attack-chain rules over the run's history; the
+   per-run and per-agent data budgets; lockdown after a tripwire.
 4. **Verifiers.** For payments the broker reads the invoice and the payee on file itself and blocks mismatches.
 5. **Decision.** All of it becomes one EngineInput; `engine.evaluate()` returns the outcome. `STEP_UP` goes to the
    approver (unreachable = denied) with a digest of the exact arguments; the approval covers only that digest, and
@@ -82,8 +84,9 @@ flowchart LR
 ## State
 
 Per run (keyed by `X-Sentinel-Run`): exposure, intent lease, atom sets, injected text, sensitive values, vault
-handles, run trust, lockdown. Per agent (across runs): adaptive trust, capped so history alone can only raise a clean
-call to `MONITOR`. Runs idle for three hours are evicted with their vault entries.
+handles, run trust, lockdown, records read per class, bytes sent out, and the call history that attack-chain rules
+match against. Per agent (across runs): adaptive trust, capped so history alone can only raise a clean call to
+`MONITOR`, and a sliding window of bytes sent out for the cross-run data budget. Runs idle for three hours are evicted with their vault entries.
 
 ## Scaling
 

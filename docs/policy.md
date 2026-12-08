@@ -110,3 +110,61 @@ fail_mode:
 ```
 
 All of it changes at runtime without a restart.
+
+## Data budgets
+
+```yaml
+budget:
+  reads:        { Public: 1000, Internal: 300, Confidential: 60, Restricted: 25 }      # records read per run
+  egress_bytes: { Public: 1000000, Internal: 200000, Confidential: 20000, Restricted: 8000 }
+  agent_window: { seconds: 3600, egress_bytes: { Confidential: 60000, Restricted: 20000 } }
+```
+
+`reads` caps how many records a run may read from resources of each class (a list output counts each item).
+`egress_bytes` caps the content a run may send out, chosen by the highest class the run has read: a run that has
+read a Restricted record gets the Restricted allowance. `agent_window` applies the same idea to one agent across
+all its runs over a sliding window, so a drip spread over many small runs adds up. Over any budget the call needs
+a human (`budget.reads.<class>`, `budget.egress.<class>`, `budget.agent_window.<class>`).
+
+## Attack chains
+
+```yaml
+chains:
+  - id: chain.restricted_read_then_egress
+    steps:
+      - { action: read, min_class: Restricted }
+      - { action: egress }
+    score: { internal: 0.3, external: 0.6 }
+    reason: this run read Restricted data and is now sending data out
+```
+
+A chain is an ordered list of steps (each may name `tool`, `action` and `min_class`). When the current call matches
+the last step and the earlier steps happened in that order earlier in the same run, the chain's score is added as a
+signal: `internal` or `external` by the call's destination. Each call may look fine alone; the sequence is what
+raises the risk. With the default scores, a Restricted read followed by an internal email is monitored, and followed
+by an external send needs a human.
+
+## Delegation
+
+When one agent asks another to act (HR asks Finance to pay something), the orchestrator names the requester in
+`X-Dwarpal-On-Behalf-Of` (`hr`, or a chain such as `hr,support`). The call is then checked against every agent in
+the chain: the tool must be granted to all of them (a step-up tier of any applies), clearance is the lowest
+`max_class`, ownership and `resource_acl` must hold for each, agent-scoped rules and sink rules of each apply, and
+agent trust is the lowest in the chain. `tools/list` shows only the tools all of them hold. Naming a more privileged
+agent adds nothing, so the header needs no credential; an agent missing from the catalogue is blocked
+(`delegation.unknown`). Records carry `on_behalf_of` and a `delegation.<requester>><caller>` id.
+
+## Previewing a policy change
+
+```bash
+dwarpal policy preview candidate.yaml --log audit/audit.jsonl --last 500
+```
+
+Before a new policy goes live, the preview replays the last N recorded decisions under it. For each record it keeps
+what the detectors observed in that run and re-derives the policy-dependent part (thresholds, weights, lease, tool
+tiers and clearance for every agent in a delegation chain, resource ACLs, rules) twice: under the policy in force
+and under the candidate. It lists every decision that would change, with the factors added and removed, and counts
+how many become stricter or looser. A fidelity line says how many recorded decisions the current policy's
+re-derivation reproduces. Budgets, chains, sink rules and egress volume are kept as recorded, because they depend
+on run state the log does not hold in full. `--fail-on-change` makes it usable as a CI gate; `--json` gives the full
+report. It uses the same deterministic engine as `dwarpal verify --replay` and never writes to the log.

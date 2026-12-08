@@ -113,7 +113,13 @@ dwarpal export LOG --format ocsf|ecs   SIEM export (NDJSON, or --array)
 dwarpal view LOG [--run ID] [--decision BLOCK]
 dwarpal explain LOG SEQ                full explanation and counterfactual analysis of one decision
 dwarpal policy check [FILE]            validate a policy before deploying it
+dwarpal policy preview FILE [--log LOG] [--last N] [--fail-on-change]
+                                       replay recent decisions under a candidate policy; list what would change
 ```
+
+An orchestrator may add two optional headers to a call: `X-Dwarpal-Task` (the user's task, which seeds the intent
+lease) and `X-Dwarpal-On-Behalf-Of` (the agent or agents that asked for the call, e.g. `hr`); a delegated call gets
+the lower privilege of every agent in the chain.
 
 ## How it decides
 

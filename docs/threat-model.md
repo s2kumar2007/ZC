@@ -61,6 +61,9 @@ proxy, so identity alone never authorises a call.
 | T14 | Broker overload, detector crash or timeout | LLM10; Agentic T4 | Per-tool fail-open / fail-closed; decision budget; approver unreachable = denied | `error.fail_open`, `error.fail_closed` |
 | T15 | Approval fatigue / using the human as an oracle | Agentic T10 | Step-up only when ambiguous; hard rules block outright; approver never queried for anything not reported as `STEP_UP` | `approved` field, step-up rate |
 | T16 | Approval argument swap: a harmless version of a call is approved, then the amount or recipient changes | Agentic T10; LLM06 | Approval bound to a digest of (run, agent, tool, exact arguments), sent to the approver in `x-dwarpal-args-digest`; an approval naming another digest or argument set is a denial; forwarded arguments re-hashed before the call | `approval.args_changed`, `notes.approval_digest` |
+| T18 | Slow drip exfiltration: data leaves in small pieces, each under every single-call check | LLM02; ATLAS AML.T0057 | Per-run data budget by class (records read, bytes out, scaled by the highest class read); per-agent sliding window across runs; egress count per run | `budget.reads.*`, `budget.egress.*`, `budget.agent_window.*`, `volume.egress` |
+| T19 | Multi-step attack chain: a sensitive read followed later by an egress, each call clean on its own | LLM02; Agentic T2 | Attack-chain rules over the run's call history (ordered steps by tool, action and class), scored by destination | `chain.*` |
+| T20 | Confused deputy: a less privileged agent gets a more privileged one to act for it | Agentic T3; LLM06 | Delegation chain (`X-Dwarpal-On-Behalf-Of`): tool tiers, clearance, ownership, ACLs, rules, sinks and trust checked for every agent in the chain; tools/list narrowed to their intersection | `delegation.*`, `policy.tool_denied.<requester>` |
 | T17 | MCP tool poisoning and rug pull: hidden instructions in a tool description, or a definition changed after the agent trusted it | LLM03; Agentic T2 | Name, description and schema of every tool pinned at startup; tool list re-read on every `tools/list` and periodically; a changed or late-appearing tool is hidden and every call to it blocked; poisoned descriptions at startup reported | `tool.definition_changed`, `tool_pin` records |
 
 ## Fail-open versus fail-closed
@@ -81,7 +84,12 @@ Configured in `policies/dwarpal.yaml` under `fail_mode` (per-tool overrides allo
 - **Semantic paraphrase of unsealed free text.** A hijacked agent that summarises a Restricted document in its own
   words defeats shingle matching; class-based sinks and least privilege are the remaining controls.
 - **An attacker who controls a legitimately allowed sink** (a compromised internal mailbox, a vendor contact on file).
-- **Slow drip exfiltration** below the per-run egress limit across many runs.
+- **Slow drip exfiltration** is bounded, not eliminated: the per-run budget and the per-agent window cap how much
+  leaves per run and per hour, but a patient attacker staying under the window, or spreading the drip across
+  several agents, still gets some data out. The window is in memory and resets when the broker restarts.
+- **Undeclared delegation**: delegation-chain trust applies only when the orchestrator names the requester in
+  `X-Dwarpal-On-Behalf-Of`. An agent asked by another through free text (a message, a ticket) is judged on its own
+  privileges; provenance and the lease still apply to the values it was handed.
 - **Lease-consistent wrong action with no detectable injection**: the injection hides every lexical tell, names only
   values that also appear in trusted records, and asks for an action the agent was already doing (pay a real unpaid
   invoice to the right account). Dwarpal steps up when provenance is ambiguous but cannot know the user's intent from
