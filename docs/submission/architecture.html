@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dwarpal — Architecture Diagram</title>
+<style>
+  @page { size: A4 landscape; margin: 10mm 12mm; }
+  body { font-family: "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11pt; color: #1b1f24; margin: 0; }
+  h1 { font-size: 16pt; margin: 0 0 2mm; font-weight: 600; }
+  p { margin: 0 0 3mm; }
+  img { width: auto; max-width: 100%; max-height: 132mm; display: block; margin: 0 auto; }
+  .notes { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6mm; margin-top: 2mm; font-size: 11pt; line-height: 1.25; }
+  .notes b { display: block; }
+</style>
+</head>
+<body>
+<h1>Dwarpal: broker placement, trust boundaries and data flows</h1>
+<p>Dwarpal is the only component holding the tool server's broker credential, so no agent call reaches a tool without passing both lanes.</p>
+<img src="architecture.svg" alt="Dwarpal architecture diagram">
+<div class="notes">
+  <div><b>Trust boundary</b>Trusted: the policy file, the catalogue, the broker and its signing key. Untrusted: the agent (its reasoning and every argument) and every tool output.</div>
+  <div><b>Outbound lane</b>Identity, least privilege, detectors, verifiers and a deterministic decision run before any sealed value is restored, and only for a sink the policy permits.</div>
+  <div><b>Inbound lane</b>Results are scanned, injected spans are stripped and secrets are sealed, with decoys planted, before the agent sees them. Both lanes write to the signed log.</div>
+</div>
+</body>
+</html>

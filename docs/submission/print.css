@@ -1,0 +1,56 @@
+/* Shared print style for the submission PDFs: A4, nothing below 11 pt. */
+@page { size: A4; margin: 12mm 13mm 12mm 13mm; }
+
+html { font-size: 11pt; }
+body {
+  font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  font-size: 11pt;
+  line-height: 1.27;
+  color: #1b1f24;
+  margin: 0;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+header.doc { border-bottom: 2px solid #2b3440; padding-bottom: 2.5mm; margin-bottom: 3mm; }
+header.doc h1 { font-size: 19pt; font-weight: 650; margin: 0; letter-spacing: -0.2px; }
+header.doc .sub { font-size: 11pt; color: #4a525c; margin-top: 1mm; }
+
+h2 {
+  font-size: 13.5pt; font-weight: 650; margin: 4mm 0 1.5mm;
+  color: #14304f; break-after: avoid;
+}
+h3 { font-size: 11.5pt; font-weight: 650; margin: 2.5mm 0 1mm; break-after: avoid; }
+p { margin: 0 0 1.8mm; }
+ul, ol { margin: 0 0 1.8mm; padding-left: 5mm; }
+li { margin: 0 0 0.6mm; }
+
+table { width: 100%; border-collapse: collapse; margin: 1mm 0 2.5mm; font-size: 11pt; break-inside: auto; }
+th, td { border: 1px solid #c9ced6; padding: 0.7mm 1.6mm; vertical-align: top; text-align: left; }
+th { background: #eef1f5; font-weight: 600; }
+tr { break-inside: avoid; }
+th.num { text-align: right; }
+td.num { text-align: right; white-space: nowrap; }
+tr.total td { font-weight: 650; background: #f6f8fa; }
+
+code { overflow-wrap: anywhere; }
+code, pre, .mono { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 11pt; }
+code { background: #f1f3f5; padding: 0 0.6mm; border-radius: 2px; }
+pre {
+  background: #f6f8fa; border: 1px solid #dde1e6; border-radius: 3px;
+  padding: 1.5mm 2.5mm; margin: 1mm 0 2.5mm; white-space: pre-wrap; line-height: 1.25; break-inside: avoid;
+}
+
+figure { margin: 1mm 0 2.5mm; break-inside: avoid; }
+figure img { width: 100%; display: block; }
+figcaption { font-size: 11pt; color: #4a525c; margin-top: 1mm; }
+
+.callout {
+  border-left: 3px solid #2f6fd6; background: #f2f6fd; padding: 1.5mm 3mm; margin: 1mm 0 2.5mm;
+  break-inside: avoid;
+}
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 5mm; }
+.muted { color: #4a525c; }
+.ok { color: #1f6f2a; font-weight: 650; }
+b, strong { font-weight: 650; }
+a { color: #14304f; text-decoration: none; }
