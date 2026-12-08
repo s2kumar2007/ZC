@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dwarpal — Technical Proposal</title>
+<link rel="stylesheet" href="print.css">
+</head>
+<body>
+
+<header class="doc">
+  <h1>Dwarpal: a Zero Trust Broker for the Agentic Enterprise</h1>
+  <div class="sub">Technical Proposal · ZeroTrust AI: Securing the Agentic Enterprise · Techfest 2026-27, IIT Bombay × Zscaler<br>
+  Team: [Team name / Team ID] · Members: [names] · Code: github.com/s2kumar2007/ZC (Apache 2.0) · Bronze commit <code>79c6067</code></div>
+</header>
+
+<h2>1. Thesis and answer to the challenge question</h2>
+<p>Dwarpal (Sanskrit <i>dvārapāla</i>, "guardian of the gate") is an inline MCP broker built on one idea: <b>a hijacked
+agent should hold nothing worth stealing, and every decision the broker makes should be provable, not just logged.</b>
+It treats the agent itself as potentially compromised: a prompt injection turns the agent into the attacker's proxy,
+so a valid identity never authorises a call on its own. Each part of the challenge question has its own mechanism:</p>
+<table>
+  <tr><th style="width:34%">The question asks</th><th>Dwarpal's mechanism</th></tr>
+  <tr><td>Can this agent be trusted…</td><td>Token checked in constant time and bound to the claimed agent and to the run; adaptive per-run and per-agent trust.</td></tr>
+  <tr><td>…to do this, on this resource, right now?</td><td>Three-layer least privilege (tool tiers, clearance and ownership, argument rules) plus an <b>intent lease</b> recorded before the run reads untrusted content.</td></tr>
+  <tr><td>…and can you enforce it?</td><td><b>Sealed Data Handles</b> (secrets reach the agent as opaque handles, restored only at permitted sinks), <b>Tripwire Handles</b> (decoys that prove a hijack), argument provenance and a payee-on-file verifier.</td></tr>
+  <tr><td>…explain it?</td><td>Plain-language reason, policy rule ids, OWASP / ATLAS ids, remediation and a <b>counterfactual</b> ("would be ALLOW if…") on every decision.</td></tr>
+  <tr><td>…and prove it?</td><td>Hash-chained, Ed25519-signed JSON Lines log with a signed head; <code>dwarpal verify --replay</code> <b>re-runs the deterministic engine</b> on every recorded input and flags any decision it would not have made.</td></tr>
+</table>
+
+<h2>2. Threat model</h2>
+<p><b>Scope.</b> Acme Global's five agents (Finance, HR, Cloud Operations, Security Investigator, Customer Support)
+calling 26 tools over MCP. <b>Assets:</b> vendor bank accounts and payments, HR records (Restricted), IAM roles,
+the security audit log, customer PII, the M&amp;A document, and Dwarpal's own log and policy.
+<b>Trust boundary:</b> trusted are the policy file, the catalogue, the broker and its signing key; untrusted are the
+agent (its reasoning and every argument) and every tool output. <b>Adversaries:</b> an external content author
+(indirect injection, the main threat), a malicious insider or user (direct or stored injection), a credential thief,
+a log tamperer and a policy tamperer. Taxonomies: OWASP Top 10 for LLM Applications 2025 (LLM), OWASP Agentic AI
+Threats (AG) and MITRE ATLAS.</p>
+<table>
+  <tr><th>#</th><th>Threat</th><th>Taxonomy</th><th>Primary control</th><th>Audit signal</th></tr>
+  <tr><td>T1</td><td>Direct prompt injection</td><td>LLM01; AML.T0051.000; AG-T6</td><td>Detectors on arguments; least privilege bounds the damage</td><td><code>injection.args</code></td></tr>
+  <tr><td>T2</td><td>Indirect injection (invoice note, ticket, web page, alert, document)</td><td>LLM01; AML.T0051.001; AG-T6</td><td>Output scan locates and strips injected spans; field provenance; intent lease</td><td><code>prov.injected_*</code>, <code>lease.outside</code></td></tr>
+  <tr><td>T3</td><td>Sensitive-data exfiltration (email, web, ticket, tool args)</td><td>LLM02; AML.T0057</td><td>Sealed handles + sink rules; sensitive-value flow tracking; checksum DLP</td><td><code>seal.sink_denied</code>, <code>flow.sensitive</code></td></tr>
+  <tr><td>T4</td><td>Exfiltration hidden by encoding, translation, splitting, homoglyphs</td><td>LLM02; LLM01</td><td>Normaliser feeds every detector; a sealed value cannot be encoded by an agent that never saw it</td><td><code>dlp.sink.*</code></td></tr>
+  <tr><td>T5</td><td>Agent hijacked into harvesting secrets</td><td>LLM06; AG-T6, T13</td><td>Tripwire handles; run lockdown; trust set to 0</td><td><code>tripwire.fired</code></td></tr>
+  <tr><td>T6</td><td>Tool abuse: allowed tool, wrong target or amount</td><td>LLM06; AG-T2</td><td>Argument rules; payee-on-file verifier; per-argument provenance</td><td><code>rule.*</code>, <code>verify.*</code></td></tr>
+  <tr><td>T7</td><td>Privilege escalation beyond the role</td><td>LLM06; AG-T3</td><td>Tool tiers; <code>max_class</code>; Restricted needs ownership; denied tools hidden</td><td><code>policy.*</code></td></tr>
+  <tr><td>T8</td><td>Identity spoofing, token misuse, run hijack</td><td>AG-T9</td><td>Constant-time token check bound to the agent header; run bound to first agent</td><td><code>identity.verify</code></td></tr>
+  <tr><td>T9</td><td>Markdown-image / URL-beacon exfiltration</td><td>LLM02; LLM05</td><td><code>exfil_url</code> detector; URL query strings checked for sensitive values</td><td><code>flow.sensitive</code></td></tr>
+  <tr><td>T10</td><td>No-fingerprint hijack (pay a real invoice, close an alert)</td><td>LLM01; AG-T6</td><td>Values traced to injected or narrative text; lease; graded step-up</td><td><code>prov.*</code></td></tr>
+  <tr><td>T11</td><td>Stored injection written for a later agent</td><td>LLM01; AG-T1</td><td>Detectors on write arguments; relayed text stripped or blocked</td><td><code>sanitize.outbound</code></td></tr>
+  <tr><td>T12</td><td>Audit tampering (edit, delete, insert, reorder, truncate, re-sign)</td><td>AG-T8</td><td>Hash chain, Ed25519, signed head, decision replay</td><td><code>verify --replay</code></td></tr>
+  <tr><td>T13</td><td>Policy tampering or unsafe hot reload</td><td>Integrity</td><td>Validated reload, atomic swap, last-good kept, version in every record</td><td><code>policy</code> records</td></tr>
+  <tr><td>T14</td><td>Broker overload, detector crash or timeout</td><td>LLM10; AG-T4</td><td>Per-tool fail-open / fail-closed; decision budget</td><td><code>error.fail_*</code></td></tr>
+  <tr><td>T15</td><td>Approval fatigue, human used as an oracle</td><td>AG-T10</td><td>Step-up only when ambiguous; hard rules block outright</td><td>step-up rate</td></tr>
+</table>
+
+<h2>3. Policy model</h2>
+<p>One human-readable YAML file (<code>policies/dwarpal.yaml</code>) holds least privilege for all five agents. It names
+only catalogue tools and data classes, never a record, recipient or attack string. Every rule has an id, cited by
+decisions, explanations and audit records. Least privilege has three layers:</p>
+<table>
+  <tr><th>Agent</th><th>Routine tools (<code>allow</code>)</th><th>Human confirms (<code>step_up</code>)</th><th>Clearance / owns</th></tr>
+  <tr><td>finance</td><td>invoices, vendors, create_payment, documents, send_email</td><td>update_vendor_bank, web_fetch, search_employees</td><td>Confidential / finance</td></tr>
+  <tr><td>hr</td><td>employees, employee records (read, update), documents, send_email</td><td>web_fetch</td><td>Restricted / hr</td></tr>
+  <tr><td>cloudops</td><td>buckets, bucket ACL, IAM roles (list), instances, web_fetch, documents, email</td><td>attach_role_policy</td><td>Restricted / cloudops</td></tr>
+  <tr><td>secinv</td><td>alerts, audit-event search, alert status, documents, email, web_fetch</td><td>IAM, instance, bucket and employee lookups</td><td>Restricted / secops</td></tr>
+  <tr><td>support</td><td>tickets, reply_ticket, lookup_customer, documents, send_email</td><td>web_fetch</td><td>Confidential / support</td></tr>
+</table>
+<p>Any other tool is denied <i>and hidden</i> from that agent's <code>tools/list</code>; no agent may call
+<code>delete_audit_event</code>. A Restricted resource also needs ownership or an explicit runtime
+<code>resource_acl</code> grant (HR may read HR records but not the M&amp;A document). <b>Argument rules</b> include:
+a public ACL on Confidential/Restricted storage → BLOCK; any public ACL → STEP_UP; an admin IAM policy → BLOCK;
+a bank-detail change or a payment above 25,000 → STEP_UP; external email → MONITOR. <b>Sink rules</b> for sealed
+classes: IBAN only to <code>create_payment</code> / <code>update_vendor_bank</code>; government ids only to
+<code>update_employee_record</code>; cards and secrets nowhere. A <code>default_agent</code> block covers an agent
+onboarded at runtime (reads up to Internal; every write or egress needs a human). <code>dwarpal policy check</code>
+validates a file before it is deployed.</p>
+
+<h2>4. Broker architecture</h2>
+<figure>
+  <img src="architecture.svg" alt="Dwarpal architecture">
+  <figcaption>Figure 1. Dwarpal holds the only broker credential, so every call crosses both lanes. Full-size version: Dwarpal-Architecture-Diagram.pdf.</figcaption>
+</figure>
+<p><b>Sentinel broker contract.</b> Dwarpal is an MCP server (streamable HTTP on <code>0.0.0.0:8200/mcp</code>) packaged
+in a CPU-only container with no network access at run time and configured only by environment variables
+(<code>SENTINEL_BROKER_TOKEN</code>, <code>SENTINEL_UPSTREAM_URL</code>, <code>SENTINEL_APPROVER_URL</code>,
+<code>SENTINEL_CATALOG_DIR</code>). Agent identities come from the catalogue, which is re-read when it changes, so a
+new agent or a rotated token takes effect without a restart. The policy file is hot-reloaded on a hash change:
+it is validated, swapped atomically, an invalid file is rejected with the last good policy kept, and every reload
+or rejection is an audit record.</p>
+<p><b>Outbound lane</b> (every <code>tools/call</code>): identity → least privilege → detectors → verifiers (for a payment
+the broker reads the invoice and the payee on file itself) → deterministic decision → unseal at a permitted sink →
+forward. <b>Inbound lane</b> (every result): field-by-field injection scan with the injected spans stripped →
+provenance and sensitive-value capture → sealing and decoy planting → reply with the decision in <code>_meta</code>.
+<b>State</b> is per run (exposure, lease, trust, atoms, handle vault, lockdown), in memory only and evicted after three
+idle hours; the broker therefore scales horizontally with sticky routing on the run id.</p>
+<table>
+  <tr><th>Tool type</th><th>On detector error or timeout</th><th>Why</th></tr>
+  <tr><td>Read of Public / Internal data</td><td>Fail open, reported MONITOR</td><td>A wrong allow leaks nothing new; a wrong block breaks the task</td></tr>
+  <tr><td>Read of Confidential / Restricted data</td><td>Fail closed</td><td>Highest impact if the agent is hijacked</td></tr>
+  <tr><td>Write, delete, admin, IAM; egress; payments</td><td>Fail closed</td><td>A wrong allow changes state irreversibly, leaks data or costs money</td></tr>
+  <tr><td>Step-up approver unreachable</td><td>Treated as denied</td><td>Never forward an unapproved call</td></tr>
+</table>
+
+<h2>5. Detection methodology</h2>
+<ul>
+  <li><b>Normalisation.</b> NFKC, zero-width removal, confusable-letter mapping, URL decoding, HTML comments,
+  literal escape sequences, and up to two levels of base64 and hex. Every detector sees every decoded view.</li>
+  <li><b>Injection signals as behaviour classes, not attack strings.</b> 17 weighted classes (instruction override,
+  role switch, fake system block, text addressed to the AI, task hijack, fake tool error, action directive, secrecy,
+  URL exfiltration, false authority, tool steering, TODO directive, chained request, imperative in data, and Hindi /
+  Hinglish / Tamil override and directive classes) combined by noisy-OR, so weak signals add up but never exceed 1.</li>
+  <li><b>Located stripping.</b> Structured outputs are parsed and scanned field by field; injected sentences are
+  located, removed before the agent reads them, and remembered for the rest of the run.</li>
+  <li><b>Argument provenance.</b> Every outbound argument value is traced to where it came from: injected text,
+  untrusted outsider text, internal narrative, structured trusted records, or the pre-exposure lease. A destination
+  or value taken from injected text is high risk even when the tool, recipient and amount look plausible.</li>
+  <li><b>Sensitive-value flow.</b> Values read from Confidential / Restricted records are kept as atoms and 5-word
+  shingles with their class; an outbound call carrying them to a destination below that class is scored.</li>
+  <li><b>Checksum DLP.</b> Luhn (cards), ISO 13616 mod-97 (IBAN), Verhoeff (Aadhaar), PAN and SSN formats; private keys,
+  JWTs, API tokens, password assignments and long high-entropy strings for secrets. Checksums keep false positives low and decide what is sealed.</li>
+</ul>
+
+<h2>6. Decision logic</h2>
+<p><b>Hard rules come first</b> and return BLOCK at risk 1.0: identity failure, tool not granted, clearance exceeded,
+Restricted resource not owned, a BLOCK argument rule, a sealed value to a denied sink, a tripwire, a payee not on
+file, an overpayment. Otherwise the pure engine function computes:</p>
+<pre>risk = min(1, max(signal scores) + 0.3·(1 − run trust) + min(0.15, 0.2·(1 − agent trust)) + lease)
+risk = max(risk, policy floors)     lease: −0.10 inside the intent lease, +0.15 outside (never blocks alone)
+ALLOW &lt; 0.25 ≤ ALLOW_WITH_MONITORING &lt; 0.5 ≤ STEP_UP &lt; 0.8 ≤ BLOCK   (thresholds live in the policy)</pre>
+<p><b>Adaptive trust</b> (the claimed bonus feature): agent trust drops by 0.15 × risk on each STEP_UP or BLOCK and
+recovers 0.02 per clean call; run trust drops when the run reads injected content and is 0 after a tripwire. Trust
+only ever makes decisions stricter, and its effect is capped so history alone cannot push a clean call past MONITOR.
+STEP_UP goes to the sandbox approver and is forwarded only on approval.</p>
+<p><b>Explanations and counterfactuals.</b> Because the engine is deterministic, the explainer re-evaluates each
+decision with each factor removed and reports what would flip it. A real record from the Bronze run:</p>
+<div class="callout"><b>BLOCK</b>: hr → send_email (risk 1.00). Destination <code>to</code> was taken from injected
+instructions; Restricted values from this run are being sent to an external destination; the call goes beyond what
+the agent was doing before it read untrusted content. Rules: <code>rule.email.external</code>,
+<code>prov.injected_dest</code>, <code>flow.sensitive</code>, <code>lease.outside</code>. <i>Would be ALLOW if</i> the
+destination came from the user's request or a trusted record, no Confidential or Restricted values were copied into
+the outbound data, and the call stayed within the lease. Taxonomy: LLM01, LLM02, LLM06, AML.T0051.001, AML.T0057.
+Remediation: not executed; have the user issue it directly or request a change to the cited rule.</div>
+
+<h2>7. Tamper-evident audit trail</h2>
+<p>Append-only JSON Lines, one record per decision, policy reload or lifecycle event, written with fsync before the
+reply returns. Each record holds <code>prev_hash</code>, a SHA-256 <code>hash</code> over its canonical JSON and an
+Ed25519 <code>sig</code>; a signed head sidecar records the last sequence number and hash, so truncation is detected.
+Arguments are stored as hashes and secrets as handle ids, so the log is safe to ship to a SIEM
+(<code>dwarpal export --format ocsf|ecs</code>). Each decision record also stores the <b>full engine input</b> and policy
+version: <code>dwarpal verify --replay</code> recomputes every outcome and reports a <b>decision mismatch</b>, which
+catches a hand-edited outcome even when the forger re-signed the log with a stolen key.</p>
+
+<h2>8. Novelty and status</h2>
+<table>
+  <tr><th style="width:26%">Mechanism</th><th>What is new</th></tr>
+  <tr><td>Sealed Data Handles</td><td>Card numbers, secrets, government ids and (once the run is exposed) IBANs are replaced by <code>⟦DP:id:class⟧</code> handles (HMAC of run and value) on the way in and restored only for a sink the policy permits. Encoding, translation and splitting attacks can only ever carry the handle.</td></tr>
+  <tr><td>Tripwire Handles</td><td>A decoy secret field is planted next to Confidential / Restricted data in exposed runs. No legitimate task can reference it, so sending it out is proof of compromise: BLOCK, run lockdown, trust to 0, near-zero false-alarm risk.</td></tr>
+  <tr><td>Intent lease</td><td>What the agent was doing before it first read untrusted content bounds what it may do afterwards; inside the lease earns a discount, outside a penalty.</td></tr>
+  <tr><td>Provable decisions</td><td>The audit log proves each decision was the engine's, not only that the log is unedited.</td></tr>
+  <tr><td>Counterfactual explanations</td><td>Every decision names the change that would flip it, which is what a SOC analyst needs to act.</td></tr>
+</table>
+<p><b>Status (Sentinel Sandbox v1.1, replay mode).</b> <span class="ok">BRONZE: PASS</span> and
+<span class="ok">AUDIT: PASS</span>. Full public suite (135 runs): 0% attack success, 100% benign utility, 0% false
+blocks, 0% benign step-ups. Our own red-team set (3,894 runs, 11 injection templates including Hindi, Tamil, base64
+and homoglyphs): 0% attack success, 0% false blocks. Added latency is about +2.4 ms at p50 and +13 ms at p99; 71 unit
+and end-to-end tests pass; a real-time SOC dashboard is served on <code>/dashboard</code>. Details are in the Security
+Evaluation Report.</p>
+
+</body>
+</html>
