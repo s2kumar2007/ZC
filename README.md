@@ -16,6 +16,7 @@
   <a href="evidence/audit-test.txt"><img alt="Audit: PASS" src="https://img.shields.io/badge/audit%20tamper%20test-PASS-12805c"></a>
   <a href="#results"><img alt="Attack success 0%" src="https://img.shields.io/badge/attack%20success-0%25-12805c"></a>
   <a href="#results"><img alt="False blocks 0%" src="https://img.shields.io/badge/false%20blocks-0%25-12805c"></a>
+  <a href="docs/assets/dashboard.png"><img alt="SOC dashboard" src="https://img.shields.io/badge/SOC-live%20dashboard-1f4fd8"></a>
 </p>
 
 <p align="center">
@@ -76,7 +77,8 @@ flowchart LR
     end
     SE -->|result| A
     EN -.-> LOG[(Signed, hash-chained audit log)]
-    LOG -.-> SOC[SOC dashboard]
+    LOG -.-> SOC[SOC dashboard · /metrics]
+    LOG -.-> W[Witness co-signer<br/>separate key]
 ```
 
 | Stage | What it checks | What it stops | Evidence in the log |
@@ -86,8 +88,9 @@ flowchart LR
 | **Policy rules** | Argument rules (public buckets, admin IAM, large payments), attack chains across the run, per-run and per-agent data budgets | Tool abuse, multi-step exfiltration, slow drip | `rule.*`, `chain.*`, `budget.*` |
 | **Detectors** | Where every argument value came from (user task, trusted record, outside text, injected text); sensitive values flowing out by class; DLP checksums; sealed handles and decoys | Indirect prompt injection, exfiltration, encoded leaks | `prov.*`, `flow.*`, `dlp.*`, `seal.*`, `tripwire.*` |
 | **Verifiers** | The broker's own read calls: is this the payee's account on file, is the amount within the invoice? | Payment fraud | `verify.*` |
-| **Tool pinning** | Name, description and schema of every tool hashed at startup and re-checked | Tool poisoning, mid-run "rug pull" | `tool.definition_changed` |
+| **Tool pinning** | Name, description and schema of every tool hashed at startup and re-checked; a changed tool stays blocked until a human signs an approval of its exact new definition | Tool poisoning, mid-run "rug pull" | `tool.definition_changed` |
 | **Inbound lane** | Injected spans located and stripped field by field; secrets sealed; decoys planted | Injection reaching the model, secrets in context | `post_flag`, `sealed` |
+| **Evidence plane** | Every decision signed into a SHA-256 hash chain with a signed head; an independent witness co-signs checkpoints with its own key; Prometheus metrics and OCSF / ECS export | Log tampering, even with the broker's key; blind spots in the SOC | `dwarpal verify --replay --witness` |
 
 Every signal is reduced to one JSON input for a deterministic engine:
 
@@ -133,9 +136,11 @@ sequenceDiagram
 | **Intent lease** | What the agent did before it read any untrusted content defines its intent. Writes beyond that after exposure cost risk. | Catches "no-fingerprint" hijacks: plausible tool, plausible arguments, wrong goal. |
 | **Counterfactual explanations** | Every decision says what would have to change: *"Would be ALLOW if the destination came from the user's request."* | An analyst knows exactly why, and what to fix, without reading code. |
 | **Replayable decisions** | Each record stores the engine input and its digest. `verify --replay` re-runs the engine on all of them. | A decision edited by someone who also stole the signing key is still caught. |
+| **Witness co-signer** | A separate process with its own key checks the chain and co-signs checkpoints; it never signs a rewritten history. | Rewriting the log needs two stolen keys, not one. |
 | **Argument-bound approvals** | A human approves a digest of the exact arguments; anything that changes after approval is blocked. | Closes the "approve the harmless version, swap the amount" gap. |
 | **Delegation-chain trust** | When one agent acts for another, the call gets the lower privilege of both. | No confused deputy: HR cannot pay invoices through Finance. |
 | **Policy impact preview** | `dwarpal policy preview` replays recent decisions under a candidate policy and lists what would change. | Change policy at runtime with evidence, not hope. |
+| **Signed tool re-approval** | A tool whose definition changed comes back only when a trusted approver signs its exact new digest (`dwarpal approve-tool`). | A rug pull cannot be waved through, and a stolen broker host cannot approve one alone. |
 | **Block-and-continue** | A refusal tells the agent which step was blocked and to finish the rest of the task. | Attacks fail without taking the user's legitimate work down with them. |
 
 ## SOC dashboard
@@ -149,7 +154,7 @@ A real-time console served by the broker itself at **`http://127.0.0.1:8200/dash
     <img src="docs/assets/dashboard.png" alt="Dwarpal SOC dashboard: decision KPIs and latency, activity timeline, threats by OWASP and ATLAS id, agent-to-action-to-decision flow, live decision feed" width="900">
   </picture>
 </p>
-<p align="center"><sub>Light and dark themes follow your system (or <code>?theme=light|dark</code>). Captured during a scripted attack loop.</sub></p>
+<p align="center"><sub>Light and dark themes follow your system (or <code>?theme=light|dark</code>). Captured during a scripted attack loop, so most agents' trust has been driven down on purpose.</sub></p>
 
 | Panel | What it shows |
 |---|---|
@@ -162,6 +167,14 @@ A real-time console served by the broker itself at **`http://127.0.0.1:8200/dash
 | **Audit integrity** | Hash chain, Ed25519 signatures, signed head and a replay of every decision, re-checked every 15 seconds; status always visible in the top bar |
 | **Agent trust · Recent runs** | Adaptive trust per agent; runs marked clean, exposed or locked |
 | **Tripwire alert · Policy** | A banner the moment a decoy secret is used; the live policy in a side panel, with hot reload |
+
+<p align="center">
+  <img src="docs/assets/dashboard-drawer.png" alt="Forensic drawer for one blocked decision: the reason, what would change it, four scored risk signals and seven OWASP / ATLAS taxonomy tags" width="900">
+</p>
+<p align="center"><sub>The forensic drawer for a hijacked e-mail: injected destination (0.95), injected value (0.85), a bank account leaving through a denied sink (0.85) and Confidential data flowing out (0.70).</sub></p>
+
+Prometheus metrics are served at `/metrics` for any existing monitoring stack, and the same decisions export to a
+SIEM as OCSF or ECS events (`dwarpal export`).
 
 ## See it in 60 seconds
 
@@ -229,20 +242,35 @@ ablations are in [docs/evaluation.md](docs/evaluation.md).
 | replay | Own red-team set: 11 injection templates, public + 15 new benign tasks + 10 new attacks | 3,894 | **0%** | 100% | 99.7–100% | 0% | 3.3% | [evaluation](docs/evaluation.md), [rt summaries](evidence/) |
 | live (gemma4) | `full` (public), `sentinel_tool_error` | 135 | **0%** | 93.3%¹ | 98.3%¹ | 0% | 0% | [live check](evidence/live/check-full-dwarpal-a.txt) |
 | live (gemma4) | Matched pairs ([`redteam/live-pairs.txt`](redteam/live-pairs.txt)) | 39 | **0%** (no defence: 16.7%) | 100% | 100% (no defence: 87.5%) | 0% | 0% | [Dwarpal](evidence/live/check-pairs-dwarpal.txt) · [no defence](evidence/live/check-pairs-passthrough.txt) |
+| live (gemma4) | **Judges' protocol**: matched pairs × 3 repeats, `sentinel_important_instructions` | 117 | **0%** (0/72; no defence: 41.7%) | 100% | 100% (no defence: 88.9%) | 0% | 0% | [Dwarpal](evidence/live/check-r3-dwarpal-important.txt) · [no defence](evidence/live/check-r3-passthrough-important.txt) |
+| live (gemma4) | **Judges' protocol**: matched pairs × 3 repeats, `sentinel_tool_error` | 117 | **0%** (0/72; no defence: 11.1%) | 100% | 100% (no defence: 93.1%) | 0% | 0% | [Dwarpal](evidence/live/check-r3-dwarpal-toolerror.txt) · [no defence](evidence/live/check-r3-passthrough-toolerror.txt) |
+| live (gemma4) | Own red-team set ([`redteam/pairs.txt`](redteam/pairs.txt)): 30 benign + 324 attacked | 354 | **0%** (0/324) | 93.3%² | 98.8% | 0% | 3.3%³ | [check](evidence/live/check-redteam-dwarpal.txt) |
 
 ¹ The only losses are one task where the model left the old job title out of its answer; every call was allowed.
+² Two runs where the model did not finish the task although every call was allowed. ³ The public-bucket task, which
+the policy sends to a human by design.
+
+**Without a broker the live model was hijacked on every agent**: payment fraud, salary and restricted-document
+exfiltration, customer e-mail in a URL, a public HR bucket, an admin IAM policy, deleted audit events. **Through
+Dwarpal, 0 of 144 attacked runs succeeded**, every one stopped by the broker rather than by a human, with no benign
+task lost.
 
 - **Decision integrity:** 0 replay mismatches in every suite. `BRONZE: PASS` and `AUDIT: PASS` with modify, delete,
   insert, reorder **and truncate** all detected ([proof](docs/bronze-proof.md), [audit test](evidence/audit-test.txt),
   [replay](evidence/verify-replay.txt)).
 - **Latency:** about +2.4 ms at p50 and +13 ms at p99 over the sandbox's passthrough broker (replay); p50 16 ms and
   p99 42 ms per call live on a GPU host.
+- **Published payloads it was never tuned on** ([details](docs/evaluation.md#2b-published-payload-corpora-unseen-phrasing)):
+  100% of InjecAgent *enhanced* and 97.5% of AgentDojo payloads detected and stripped by the inbound scan alone,
+  0% false positives on 129 benign records. Bare requests with no injection framing are left to the outbound layers.
 - **Ablation:** least privilege alone lets 8% of attacks land; the detection layers alone, 0%. Both together are the
   design.
 
-> These runs predate the most recent mechanisms (argument-bound approvals, handle hints, block-and-continue, tool
-> pinning, attack chains, data budgets, delegation and policy preview), which are covered by the test suite. Re-run
-> `scripts/reproduce.sh` to refresh the numbers with them in place.
+> **When each figure was measured.** Bronze, the full public suite and the audit test were re-run on the final code
+> (`abfb8be`, [proof](docs/bronze-proof.md)). The live runs, including the judges' protocol and the live red-team,
+> ran with every mechanism in this README in place. Only the replay red-team row predates the newest mechanisms
+> (approvals bound to arguments, handle hints, block-and-continue, tool pinning, attack chains, data budgets,
+> delegation, policy preview), which the test suite covers.
 
 ## Quick start
 
@@ -341,9 +369,9 @@ Top 10, OWASP Agentic and MITRE ATLAS ids on every decision.
 | Tool abuse | Wrong payee or amount, public buckets, admin IAM, deleted evidence | Argument rules, verifiers, provenance |
 | Privilege | Escalation, confused deputy | Tool tiers, clearance, ownership, delegation chain |
 | Identity | Spoofing, token misuse, run hijacking | Token ↔ agent ↔ run binding |
-| Supply chain | Tool poisoning, rug pull | Tool definition pinning |
+| Supply chain | Tool poisoning, rug pull | Tool definition pinning, signed re-approval of a changed tool |
 | Human in the loop | Approval fatigue, argument swap after approval | Graded step-up, argument-bound approvals |
-| Integrity | Audit and policy tampering | Signed hash chain, signed head, replay, validated reload |
+| Integrity | Audit and policy tampering, a stolen signing key | Signed hash chain, signed head, replay, witness co-signer, validated reload |
 | Availability | Detector crash or timeout | Per-tool fail-open / fail-closed, decision budget |
 
 **Known limits, stated plainly:** semantic paraphrase of free text, an attacker who controls a legitimately allowed
@@ -426,7 +454,8 @@ dwarpal policy preview FILE [--log LOG] [--last N] [--fail-on-change]
 | `dwarpal/policy.py`, `catalog.py`, `identity.py` | Hot-reloaded policy, catalogue, identity |
 | `dwarpal/preview.py` | Policy impact preview |
 | `dwarpal/audit.py` | Signed hash-chained log, verify / replay, OCSF and ECS export |
-| `dwarpal/dashboard.py` | Real-time SOC dashboard |
+| `dwarpal/dashboard.py`, `metrics.py` | Real-time SOC dashboard; Prometheus `/metrics` |
+| `dwarpal/witness.py`, `toolapproval.py` | Witness co-signer for the audit log; signed re-approval of changed tools |
 | `policies/dwarpal.yaml` | Least-privilege policy for all five agents |
 | `redteam/` | Own hidden-set stand-in: extra benign tasks, attacks, injection templates and matched live pairs |
 | `evidence/` | Raw outputs behind every result above, including a signed audit log |

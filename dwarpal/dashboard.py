@@ -12,6 +12,8 @@ import asyncio
 import hmac
 import json
 import os
+import shutil
+import tempfile
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
@@ -76,12 +78,23 @@ def routes(broker, settings) -> list[Route]:
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
+    def verify_snapshot() -> tuple[bool, list, dict]:
+        """Verify a consistent copy: the log and its signed head are taken together under the writer's lock, so a
+        record being appended mid-check never reads as a truncated or tampered log."""
+        log = broker.audit
+        with tempfile.TemporaryDirectory(prefix="dwarpal-verify-") as tmp:
+            copy = os.path.join(tmp, "audit.jsonl")
+            with log._lock:
+                shutil.copyfile(log.path, copy)
+                for side in (".head", ".pub"):
+                    if os.path.exists(str(log.path) + side):
+                        shutil.copyfile(str(log.path) + side, copy + side)
+            return verify(copy, read_pubkeys(copy), True)
+
     async def do_verify(request: Request):
         if not allowed(request):
             return deny()
-        ok, problems, stats = await asyncio.to_thread(
-            verify, settings.audit_log, read_pubkeys(settings.audit_log), True
-        )
+        ok, problems, stats = await asyncio.to_thread(verify_snapshot)
         return JSONResponse({"ok": ok, "problems": problems[:10], "stats": stats})
 
     async def policy_text(request: Request):
