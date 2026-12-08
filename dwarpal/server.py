@@ -47,6 +47,71 @@ async def wait_for(url: str, seconds: int = 110) -> None:
     raise RuntimeError(f"tool server at {url} not reachable after {seconds}s")
 
 
+class Upstream:
+    """The broker's MCP connection to the tool server, kept alive by a supervisor task.
+
+    The connection lives in its own task (anyio scopes must be exited by the task that entered them) and never
+    inside the server's lifespan scope: if it dies (a reset socket, a tool server restart), only the calls in flight
+    fail, through the broker's per-tool fail mode, and the supervisor reconnects. Failed calls are never retried,
+    because a write may already have executed.
+    """
+
+    def __init__(self, url: str, token: str, call_timeout: float = 25.0) -> None:
+        self.url = url
+        self.token = token
+        self.call_timeout = call_timeout
+        self.client: Client | None = None
+        self.connected = asyncio.Event()
+        self.reconnects = 0
+        self._task: asyncio.Task | None = None
+
+    async def start(self, wait: float = 120.0) -> None:
+        self._task = asyncio.create_task(self._supervise())
+        await asyncio.wait_for(self.connected.wait(), wait)
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._task
+
+    async def _supervise(self) -> None:
+        delay = 0.5
+        while True:
+            try:
+                http = create_mcp_http_client(headers={"Authorization": f"Bearer {self.token}"})
+                async with Client(streamable_http_client(self.url, http_client=http)) as client:
+                    self.client = client
+                    self.connected.set()
+                    delay = 0.5
+                    await asyncio.Event().wait()  # hold the connection until it fails or we are cancelled
+            except asyncio.CancelledError:
+                raise
+            except BaseException as e:  # noqa: BLE001  (ExceptionGroup from the transport's task group)
+                if self.connected.is_set():
+                    self.reconnects += 1
+                print(f"dwarpal: upstream connection lost ({type(e).__name__}); reconnecting", flush=True)
+            finally:
+                self.client = None
+                self.connected.clear()
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 5.0)
+
+    async def get(self) -> Client:
+        if self.client is None:
+            await asyncio.wait_for(self.connected.wait(), self.call_timeout)
+        assert self.client is not None
+        return self.client
+
+    async def call_tool(self, tool: str, args: dict, meta: dict):
+        client = await self.get()
+        return await asyncio.wait_for(client.call_tool(tool, args, meta=meta), self.call_timeout)
+
+    async def list_tools(self):
+        client = await self.get()
+        return await asyncio.wait_for(client.list_tools(), self.call_timeout)
+
+
 def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
     settings = settings or Settings()
     catalog = Catalog(settings.catalog_dir)
@@ -77,11 +142,10 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
 
     policy = PolicyStore(settings.policy_path, on_reload=on_reload)
     holder["policy"] = policy
-    upstream_holder: dict = {}
+    upstream = Upstream(settings.upstream_url, settings.broker_token())
 
     async def upstream_call(tool: str, args: dict, agent: str) -> tuple[str, bool]:
-        client: Client = upstream_holder["client"]
-        result = await client.call_tool(tool, args, meta={AGENT_META_KEY: agent})
+        result = await upstream.call_tool(tool, args, meta={AGENT_META_KEY: agent})
         text = "\n".join(c.text for c in result.content if isinstance(c, TextContent))
         return text, bool(result.is_error)
 
@@ -114,7 +178,7 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
     async def recheck_tools() -> None:
         """Re-read the upstream tool list and compare it with the pinned definitions (rug-pull detection)."""
         try:
-            fresh = await upstream_holder["client"].list_tools()
+            fresh = await upstream.list_tools()
         except Exception as e:  # noqa: BLE001  (an unreachable tool server shows up on the next call anyway)
             print(f"dwarpal: tool recheck failed: {type(e).__name__}", flush=True)
             return
@@ -129,18 +193,18 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
     @contextlib.asynccontextmanager
     async def lifespan(server) -> AsyncIterator[dict]:
         await wait_for(settings.upstream_url)
-        http = create_mcp_http_client(headers={"Authorization": f"Bearer {settings.broker_token()}"})
-        async with Client(streamable_http_client(settings.upstream_url, http_client=http)) as upstream:
-            upstream_holder["client"] = upstream
+        await upstream.start()
+        task = None
+        try:
             tools = await upstream.list_tools()
             broker.set_tools(tools.tools)
             print(f"dwarpal: connected upstream, {len(tools.tools)} tools pinned", flush=True)
             task = asyncio.create_task(recheck_loop()) if settings.tool_recheck > 0 else None
-            try:
-                yield {"tools": tools}
-            finally:
-                if task is not None:
-                    task.cancel()
+            yield {"tools": tools}
+        finally:
+            if task is not None:
+                task.cancel()
+            await upstream.stop()
 
     def who(ctx) -> identity.Identity:
         headers = ctx.request.headers
