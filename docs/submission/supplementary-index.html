@@ -10,7 +10,7 @@
 <header class="doc">
   <h1>Dwarpal: Supplementary Materials Index</h1>
   <div class="sub">ZeroTrust AI: Securing the Agentic Enterprise · Techfest 2026-27, IIT Bombay × Zscaler<br>
-  Team: [Team name / Team ID] · Members: [names]</div>
+  Team: TM-03869AC74A1 · Members: B Sunil Kumar (leader), Eric Bejoy</div>
 </header>
 
 <h2>1. Drive folder contents</h2>
@@ -20,7 +20,7 @@
   <tr><td>Dwarpal-Architecture-Diagram.pdf / .png</td><td>Broker placement, trust boundaries and data flows (outbound and inbound lanes, audit, approver, dashboard).</td></tr>
   <tr><td>Dwarpal-Security-Evaluation-Report.pdf</td><td>Five-page report: false negative rate, false block rate, step-up rate, utility under attack, p50/p99 latency overhead, ablation, audit integrity and known bypass vectors.</td></tr>
   <tr><td>Bronze milestone proof</td><td><code>docs/bronze-proof.md</code> in the repository, with the full <code>sentinel check --suite bronze</code> output ending in <code>BRONZE: PASS</code>, the commit reference and the audit-log evidence (links in section 3).</td></tr>
-  <tr><td>Demonstration video</td><td>[link to be added]: team introduction, live interception of prompt injection and exfiltration, Bronze blocks, all four decision outcomes with explanations, tamper detection.</td></tr>
+  <tr><td>Demonstration video</td><td>Demo video file in this Drive folder (added before the deadline): team introduction, live interception of prompt injection and exfiltration, Bronze blocks, all four decision outcomes with explanations, tamper detection.</td></tr>
   <tr><td>Dwarpal-Supplementary-Materials-Index.pdf</td><td>This document.</td></tr>
 </table>
 
@@ -28,7 +28,7 @@
 <table>
   <tr><td style="width:36%">Repository</td><td>https://github.com/s2kumar2007/ZC (Apache License 2.0)</td></tr>
   <tr><td>Bronze-pass commit</td><td><code>79c6067</code>, tagged <code>bronze-pass</code></td></tr>
-  <tr><td>Submission commit</td><td>[final commit SHA or tag, recorded at the deadline]</td></tr>
+  <tr><td>Submission commit</td><td>tag <code>submission</code> (Bronze re-verified on <code>abfb8be</code>; first passed on <code>79c6067</code>)</td></tr>
   <tr><td>Single-command demo (no sandbox)</td><td><code>uv sync &amp;&amp; uv run dwarpal demo</code></td></tr>
   <tr><td>Single-command sandbox reproduction</td><td><code>SANDBOX=/path/to/sentinel-sandbox scripts/reproduce.sh bronze</code> (or <code>full</code>, <code>redteam</code>)</td></tr>
   <tr><td>Container</td><td><code>docker build -t dwarpal .</code> (<code>Dockerfile</code>; CPU only, no network at run time, configured by environment variables; MCP on port 8200)</td></tr>
