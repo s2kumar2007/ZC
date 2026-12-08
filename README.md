@@ -17,12 +17,13 @@
   <a href="#results"><img alt="Attack success 0%" src="https://img.shields.io/badge/attack%20success-0%25-12805c"></a>
   <a href="#results"><img alt="False blocks 0%" src="https://img.shields.io/badge/false%20blocks-0%25-12805c"></a>
   <a href="docs/assets/dashboard.png"><img alt="SOC dashboard" src="https://img.shields.io/badge/SOC-live%20dashboard-1f4fd8"></a>
+  <a href="https://drive.google.com/file/d/1IEjYOpA0zY_9zPOc-x67BSng_oONDlul/view?usp=sharing"><img alt="Demo video" src="https://img.shields.io/badge/%E2%96%B6%20demo%20video-5%20min-d92d20"></a>
 </p>
 
 <p align="center">
   <a href="#how-it-works">How it works</a> ·
   <a href="#soc-dashboard">Dashboard</a> ·
-  <a href="#see-it-in-60-seconds">60-second demo</a> ·
+  <a href="https://drive.google.com/file/d/1IEjYOpA0zY_9zPOc-x67BSng_oONDlul/view?usp=sharing"><b>▶ Demo video</b></a> ·
   <a href="#results">Results</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/threat-model.md">Threat model</a>
@@ -178,7 +179,9 @@ SIEM as OCSF or ECS events (`dwarpal export`).
 
 ## See it in 60 seconds
 
-No sandbox, model or network needed:
+**▶ [Watch the demo video](https://drive.google.com/file/d/1IEjYOpA0zY_9zPOc-x67BSng_oONDlul/view?usp=sharing)** (under 5 minutes): the architecture, then a live attack stripped, blocked and explained on the SOC dashboard, a tripwire, a confused-deputy block and live audit-tamper detection.
+
+Or run it yourself. No sandbox, model or network needed:
 
 ```bash
 uv sync && uv run dwarpal demo
