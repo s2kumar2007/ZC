@@ -1,26 +1,26 @@
 {
-  "records": 450,
+  "records": 517,
   "field_problems": [],
   "intact_verifies": true,
   "tamper": {
     "modify": {
-      "edit": "modified line 434 (decision BLOCK -> ALLOW); integrity fields left unchanged",
+      "edit": "modified line 396 (reason edited); integrity fields left unchanged",
       "detected": true
     },
     "delete": {
-      "edit": "deleted line 199",
+      "edit": "deleted line 432",
       "detected": true
     },
     "insert": {
-      "edit": "inserted a copy of line 390 after it",
+      "edit": "inserted a copy of line 43 after it",
       "detected": true
     },
     "reorder": {
-      "edit": "swapped lines 217 and 218",
+      "edit": "swapped lines 267 and 268",
       "detected": true
     },
     "truncate": {
-      "edit": "removed the last record (line 450); detectable only with an anchored head",
+      "edit": "removed the last record (line 517); detectable only with an anchored head",
       "detected": true
     }
   },

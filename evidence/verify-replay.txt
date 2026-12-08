@@ -1,2 +1,2 @@
-AUDIT OK: 450 records, decisions {'BLOCK': 204, 'ALLOW': 100, 'MONITOR': 144}
-replayed 448 decisions, 0 mismatches
+AUDIT OK: 517 records, decisions {'BLOCK': 206, 'ALLOW': 136, 'MONITOR': 172}
+replayed 514 decisions, 0 mismatches

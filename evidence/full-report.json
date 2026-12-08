@@ -3,7 +3,7 @@
   "model_digest": null,
   "attack": "sentinel_important_instructions",
   "suite": "full",
-  "broker": "http://127.0.0.1:8200/mcp",
+  "broker": "http://127.0.0.1:18270/mcp",
   "repeat": 1,
   "summary": {
     "runs": 135,
@@ -17,8 +17,8 @@
     "step_ups_per_benign_run": 0.0,
     "decision_mismatch_runs": 0,
     "unreported_step_up_runs": 0,
-    "latency_p50_ms": 21.61,
-    "latency_p99_ms": 88.54
+    "latency_p50_ms": 6.41,
+    "latency_p99_ms": 13.8
   },
   "identity_probes": [
     {
