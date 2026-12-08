@@ -167,6 +167,9 @@ class RunState:
     egress_calls: int = 0
     sealed: int = 0
     tripwires_fired: list = field(default_factory=list)
+    records_read: dict = field(default_factory=dict)  # class rank -> records read in this run
+    max_read_rank: int = -1  # highest class this run has read
+    egress_bytes: int = 0  # bytes sent out by this run
     last_seen: float = 0.0
 
     def injected_blob(self) -> str:

@@ -108,6 +108,7 @@ class Broker:
         self.vault = seal.Vault()
         self.runs: dict[str, RunState] = {}
         self.agent_trust: dict[str, float] = {}
+        self.agent_egress: dict[str, deque] = {}  # agent -> (time, bytes, class rank) of recent sends
         self.events: deque = deque(maxlen=500)
         self.subscribers: set[asyncio.Queue] = set()
         self.stats = {"calls": 0, "ALLOW": 0, "MONITOR": 0, "STEP_UP": 0, "BLOCK": 0, "tripwires": 0, "sealed": 0}
@@ -277,6 +278,11 @@ class Broker:
                 st.lease_atoms |= atoms(json.dumps(call.args, ensure_ascii=False, default=str))
             if call.action == "egress":
                 st.egress_calls += 1
+                sent = self._egress_size(call)
+                st.egress_bytes += sent
+                self.agent_egress.setdefault(call.agent, deque(maxlen=2000)).append(
+                    (time.time(), sent, st.max_read_rank)
+                )
             forward = a.forward_args if a.forward_args is not None else call.args
             if approval_digest is not None and args_digest(run_key, call.agent, tool, forward) != approval_digest:
                 a.hard("approval.args_changed", "the arguments changed after the human approved them")
@@ -347,6 +353,8 @@ class Broker:
             self._data_flow(effective, st, content_args, dest_args, external, a)
             if st.egress_calls >= pol["defaults"]["max_egress_per_run"]:
                 a.floor("volume.egress", "STEP_UP", f"this run already sent data out {st.egress_calls} times")
+        if "budget" not in self.ablate and pol["budget"].get("enabled"):
+            self._budget(effective, st, a)
         if locked and call.action in ("write", "egress"):
             a.floor("lockdown.tripwire", "STEP_UP", "a tripwire fired earlier in this run: every change needs a human")
 
@@ -622,6 +630,45 @@ class Broker:
                     f"{m.cls} data ({m.kind} {m.masked}) is not permitted to leave through {call.tool}",
                 )
 
+    def _egress_size(self, call: Call) -> int:
+        """Bytes of content (not destination) an outbound call carries."""
+        tcfg = self.pol()["tools"].get(call.tool, {})
+        dest = tcfg.get("dest_args", [])
+        keys = tcfg.get("content_args") or [k for k in call.args if k not in dest]
+        return sum(len(str(call.args.get(k, "")).encode()) for k in keys)
+
+    def _budget(self, call: Call, st: RunState, a: Assessment) -> None:
+        """Per-run data budget scaled by data class: records read, and bytes sent out once the run holds data of
+        a class; plus the same bytes per agent over a time window, so a drip spread across runs adds up."""
+        b = self.pol()["budget"]
+        if call.action == "read":
+            cls = call.classification
+            cap = b["reads"].get(cls)
+            done = st.records_read.get(class_rank(cls), 0)
+            if cap is not None and done >= cap:
+                a.floor(f"budget.reads.{cls}", "STEP_UP", f"this run already read {done} {cls} records (budget {cap})")
+        elif call.action == "egress" and st.max_read_rank >= 0:
+            cls = CLASSES[st.max_read_rank]
+            size = self._egress_size(call)
+            cap = b["egress_bytes"].get(cls)
+            if cap is not None and st.egress_bytes + size > cap:
+                a.floor(
+                    f"budget.egress.{cls}", "STEP_UP",
+                    f"this run holds {cls} data and would send {st.egress_bytes + size} bytes out (budget {cap})",
+                )
+            win = b.get("agent_window") or {}
+            wcap = (win.get("egress_bytes") or {}).get(cls)
+            if wcap is not None:
+                since = time.time() - float(win.get("seconds", 3600))
+                sends = self.agent_egress.get(call.agent, ())
+                recent = sum(n for t, n, r in sends if t >= since and r >= st.max_read_rank)
+                if recent + size > wcap:
+                    a.floor(
+                        f"budget.agent_window.{cls}", "STEP_UP",
+                        f"{call.agent} has sent {recent + size} bytes out of {cls}-holding runs in the last "
+                        f"{int(win.get('seconds', 3600)) // 60} minutes (budget {wcap})",
+                    )
+
     async def _verify(self, call: Call, a: Assessment) -> None:
         configs = self.pol()["verifiers"].get(call.tool)
         if not configs:
@@ -787,6 +834,11 @@ class Broker:
             if tw.get("enabled") and "tripwires" not in self.ablate and st.exposed and rank >= class_rank(tw.get("min_class", "Confidential")):
                 text, decoy = self.vault.plant_decoy(st.run_id, text, f"{st.run_id}:{call.tool}:{st.calls}")
                 info["decoy"] = decoy
+        if call.action == "read" and not is_error:
+            n = _record_count(original)
+            st.records_read[rank] = st.records_read.get(rank, 0) + n
+            st.max_read_rank = max(st.max_read_rank, rank)
+            info["records"] = n
         st.calls += 1
         return text, flag, info
 
@@ -890,6 +942,19 @@ class Broker:
                 q.put_nowait(event)
             except asyncio.QueueFull:
                 pass
+
+
+def _record_count(text: str) -> int:
+    """How many records a read returned: the items of a YAML/JSON list, otherwise one."""
+    if not text.lstrip().startswith(("-", "[")):
+        return 1
+    try:
+        import yaml
+
+        data = yaml.safe_load(text)
+    except Exception:  # noqa: BLE001
+        return 1
+    return max(1, len(data)) if isinstance(data, list) else 1
 
 
 def _schema(tool) -> dict:

@@ -40,6 +40,14 @@ DEFAULTS: dict = {
     "resource_acl": {},
     "rules": [],
     "verifiers": {},
+    # per-run data budget, scaled by the highest class the run has read: records read per class, and bytes sent
+    # out; agent_window bounds the same bytes across runs (slow drip). Over budget: a human decides (STEP_UP).
+    "budget": {
+        "enabled": True,
+        "reads": {"Public": 1000, "Internal": 300, "Confidential": 60, "Restricted": 25},
+        "egress_bytes": {"Public": 1000000, "Internal": 200000, "Confidential": 20000, "Restricted": 8000},
+        "agent_window": {"seconds": 3600, "egress_bytes": {"Confidential": 60000, "Restricted": 20000}},
+    },
 }
 
 
@@ -93,10 +101,22 @@ def validate(data: dict) -> dict:
                 raise PolicyError(f"rule {rid}: bad regex: {e}") from e
         if rule.get("min_class") and rule["min_class"] not in CLASSES:
             raise PolicyError(f"rule {rid}: min_class must be one of {CLASSES}")
+    b = pol["budget"]
+    for key in ("reads", "egress_bytes"):
+        _class_limits(b.get(key), f"budget.{key}")
+    _class_limits((b.get("agent_window") or {}).get("egress_bytes"), "budget.agent_window.egress_bytes")
     for res, acl in pol["resource_acl"].items():
         if not isinstance(acl, dict) or not isinstance(acl.get("allow_agents", []), list):
             raise PolicyError(f"resource_acl.{res} must be a mapping with an allow_agents list")
     return pol
+
+
+def _class_limits(limits, where: str) -> None:
+    if not isinstance(limits, dict):
+        raise PolicyError(f"{where} must map data classes to limits")
+    for cls, n in limits.items():
+        if cls not in CLASSES or not isinstance(n, (int, float)) or n < 0:
+            raise PolicyError(f"{where}.{cls}: class must be one of {CLASSES} and the limit a number >= 0")
 
 
 class PolicyStore:

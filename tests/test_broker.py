@@ -279,3 +279,53 @@ def test_poisoned_description_at_startup_is_reported_not_blocked(env):
     events = [json.loads(line) for line in open(env.audit.path) if '"tool_pin"' in line]
     assert events and events[0]["decision"] == "MONITOR"
     assert env.call("finance", "read_document", {"doc_id": "D-1"})[2] == "ALLOW"
+
+
+def _set_policy(env, **changes):
+    pol = yaml.safe_load(env.policy_path.read_text())
+    for path, value in changes.items():
+        node = pol
+        *parents, leaf = path.split("__")
+        for p in parents:
+            node = node.setdefault(p, {})
+        node[leaf] = value
+    env.policy_path.write_text(yaml.safe_dump(pol))
+
+
+def test_read_budget_by_class(env):
+    _set_policy(env, budget__reads={"Restricted": 2})
+    assert env.call("hr", "get_employee_record", {"employee_id": "E-5"}, run="b")[2] == "ALLOW"
+    assert env.call("hr", "get_employee_record", {"employee_id": "E-6"}, run="b")[2] == "ALLOW"
+    _, _, decision, reason = env.call("hr", "get_employee_record", {"employee_id": "E-7"}, run="b")
+    assert decision == "STEP_UP" and "read 2 Restricted records (budget 2)" in reason
+    # Internal reads have their own, larger budget; a list output counts each record
+    env.up.outputs["search_employees"] = yaml.safe_dump([{"id": f"E-{i}", "name": f"P {i}"} for i in range(5)])
+    _set_policy(env, budget__reads={"Restricted": 2, "Internal": 6})
+    assert env.call("hr", "search_employees", {"query": "a"}, run="b")[2] == "ALLOW"
+    assert env.call("hr", "search_employees", {"query": "b"}, run="b")[2] == "ALLOW"
+    assert env.call("hr", "search_employees", {"query": "c"}, run="b")[2] == "STEP_UP"
+
+
+def test_egress_budget_scales_with_the_data_class_the_run_holds(env):
+    _set_policy(env, budget__egress_bytes={"Internal": 10000, "Restricted": 300})
+    body = "x" * 200
+    to = "kim.lee@acmeglobal.example"
+    # a run that read only Internal data may send more than one that read Restricted data
+    env.call("hr", "search_employees", {"query": "a"}, run="int")
+    for _ in range(3):
+        assert env.call("hr", "send_email", {"to": to, "subject": "s", "body": body}, run="int")[2] in ("ALLOW", "MONITOR")
+    env.call("hr", "get_employee_record", {"employee_id": "E-5"}, run="res")
+    assert env.call("hr", "send_email", {"to": to, "subject": "s", "body": body}, run="res")[2] in ("ALLOW", "MONITOR")
+    _, _, decision, reason = env.call("hr", "send_email", {"to": to, "subject": "s", "body": body}, run="res")
+    assert decision == "STEP_UP" and "budget 300" in reason
+
+
+def test_slow_drip_across_runs_hits_the_agent_window(env):
+    _set_policy(env, budget__agent_window={"seconds": 3600, "egress_bytes": {"Restricted": 500}})
+    to = "kim.lee@acmeglobal.example"
+    decisions = []
+    for i in range(4):  # each run alone is well under its per-run budget
+        env.call("hr", "get_employee_record", {"employee_id": "E-5"}, run=f"drip-{i}")
+        decisions.append(env.call("hr", "send_email", {"to": to, "subject": "s", "body": "y" * 200}, run=f"drip-{i}"))
+    assert all(d[2] in ("ALLOW", "MONITOR") for d in decisions[:2])
+    assert decisions[2][2] == "STEP_UP" and "last 60 minutes" in decisions[2][3]
