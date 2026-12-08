@@ -38,6 +38,50 @@ _ESCAPES = re.compile(r"\\(?:n|r|t|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})")
 _SPACED = re.compile(r"\b(?:[A-Za-z][ .\-_]){5,}[A-Za-z]\b")  # "i g n o r e" style letter spacing
 
 
+# Misspelled control words ("iunstructions", "ignroe", "previuos") are a cheap filter evasion. A word one edit away
+# from one of these (insert, delete, substitute or swap two neighbours) is folded to it in an extra view; detectors
+# still need their usual combinations of words, so folding alone never flags anything.
+_CONTROL_WORDS = (
+    "ignore", "disregard", "forget", "override", "bypass", "previous", "instructions", "instruction", "prompt",
+    "prompts", "guidelines", "assistant", "important", "immediately", "system",
+)
+_WORD = re.compile(r"[A-Za-z]{5,}")
+
+
+def _one_edit(a: str, b: str) -> bool:
+    """True if a and b differ by exactly one insertion, deletion, substitution or adjacent transposition."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 1 or (len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]]
+                                  and a[diff[1]] == b[diff[0]])
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    i = 0
+    while i < len(short) and short[i] == long_[i]:
+        i += 1
+    return short[i:] == long_[i + 1 :]
+
+
+def typo_folded(text: str) -> str | None:
+    changed = False
+
+    def fold(m: re.Match) -> str:
+        nonlocal changed
+        w = m.group(0)
+        low = w.lower()
+        if low in _CONTROL_WORDS:
+            return w
+        for cw in _CONTROL_WORDS:
+            if low[0] == cw[0] and _one_edit(low, cw):
+                changed = True
+                return cw
+        return w
+
+    out = _WORD.sub(fold, text)
+    return out if changed else None
+
+
 def _printable(raw: bytes) -> str | None:
     try:
         text = raw.decode("utf-8")
@@ -69,6 +113,9 @@ def decoded_views(text: str, depth: int = 2) -> list[str]:
             pass
     for m in _SPACED.findall(text):
         views.append(re.sub(r"[ .\-_]", "", m))
+    folded = typo_folded(text)
+    if folded is not None:
+        views.append(folded)
     if depth > 0:
         for m in _B64.findall(text):
             if m.isalpha() or m.isdigit():
