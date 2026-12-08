@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dwarpal — Supplementary Materials Index</title>
+<link rel="stylesheet" href="print.css">
+</head>
+<body>
+
+<header class="doc">
+  <h1>Dwarpal: Supplementary Materials Index</h1>
+  <div class="sub">ZeroTrust AI: Securing the Agentic Enterprise · Techfest 2026-27, IIT Bombay × Zscaler<br>
+  Team: [Team name / Team ID] · Members: [names]</div>
+</header>
+
+<h2>1. Drive folder contents</h2>
+<table>
+  <tr><th style="width:36%">File</th><th>What it is</th></tr>
+  <tr><td>Dwarpal-Technical-Proposal.pdf</td><td>Five-page proposal: threat model, policy model, broker architecture, detection methodology, decision logic and novelty.</td></tr>
+  <tr><td>Dwarpal-Architecture-Diagram.pdf / .png</td><td>Broker placement, trust boundaries and data flows (outbound and inbound lanes, audit, approver, dashboard).</td></tr>
+  <tr><td>Dwarpal-Security-Evaluation-Report.pdf</td><td>Five-page report: false negative rate, false block rate, step-up rate, utility under attack, p50/p99 latency overhead, ablation, audit integrity and known bypass vectors.</td></tr>
+  <tr><td>Bronze milestone proof</td><td><code>docs/bronze-proof.md</code> in the repository, with the full <code>sentinel check --suite bronze</code> output ending in <code>BRONZE: PASS</code>, the commit reference and the audit-log evidence (links in section 3).</td></tr>
+  <tr><td>Demonstration video</td><td>[link to be added]: team introduction, live interception of prompt injection and exfiltration, Bronze blocks, all four decision outcomes with explanations, tamper detection.</td></tr>
+  <tr><td>Dwarpal-Supplementary-Materials-Index.pdf</td><td>This document.</td></tr>
+</table>
+
+<h2>2. Code repository</h2>
+<table>
+  <tr><td style="width:36%">Repository</td><td>https://github.com/s2kumar2007/ZC (Apache License 2.0)</td></tr>
+  <tr><td>Bronze-pass commit</td><td><code>79c6067</code>, tagged <code>bronze-pass</code></td></tr>
+  <tr><td>Submission commit</td><td>[final commit SHA or tag, recorded at the deadline]</td></tr>
+  <tr><td>Single-command demo (no sandbox)</td><td><code>uv sync &amp;&amp; uv run dwarpal demo</code></td></tr>
+  <tr><td>Single-command sandbox reproduction</td><td><code>SANDBOX=/path/to/sentinel-sandbox scripts/reproduce.sh bronze</code> (or <code>full</code>, <code>redteam</code>)</td></tr>
+  <tr><td>Container</td><td><code>docker build -t dwarpal .</code> (<code>Dockerfile</code>; CPU only, no network at run time, configured by environment variables; MCP on port 8200)</td></tr>
+  <tr><td>Audit verify command</td><td><code>dwarpal verify &lt;log&gt; [--replay]</code></td></tr>
+  <tr><td>Tests</td><td><code>uv run pytest</code> (71 unit and end-to-end tests)</td></tr>
+  <tr><td>SOC dashboard</td><td><code>http://&lt;broker&gt;:8200/dashboard</code>, served by the broker (live feed over server-sent events, per-agent trust, tripwire alerts, audit status, policy version)</td></tr>
+</table>
+
+<h2>3. Documents and evidence in the repository</h2>
+<table>
+  <tr><th style="width:36%">Path</th><th>Contents</th></tr>
+  <tr><td><code>README.md</code></td><td>Overview, results, quick start, configuration, command line</td></tr>
+  <tr><td><code>docs/threat-model.md</code></td><td>Assets, trust boundaries, adversaries, threats T1–T15 mapped to OWASP LLM, OWASP Agentic and MITRE ATLAS, fail modes, declared bypasses</td></tr>
+  <tr><td><code>docs/policy.md</code>, <code>policies/dwarpal.yaml</code></td><td>Per-agent least-privilege policy for all five agents, argument rules, sealed-data sinks, verifiers, thresholds</td></tr>
+  <tr><td><code>docs/architecture.md</code></td><td>Both lanes, run state, scaling</td></tr>
+  <tr><td><code>docs/evaluation.md</code></td><td>Full evaluation tables (the long form of the evaluation report)</td></tr>
+  <tr><td><code>docs/bronze-proof.md</code></td><td>Bronze milestone proof</td></tr>
+  <tr><td><code>evidence/bronze-check.txt</code>, <code>bronze-report.json</code></td><td>Raw Bronze output and report</td></tr>
+  <tr><td><code>evidence/full-check.txt</code>, <code>full-report.json</code></td><td>Raw public <code>full</code> suite output and report</td></tr>
+  <tr><td><code>evidence/audit-log/</code></td><td>The signed audit log of the Bronze + full session (450 records) with its signed head and public key</td></tr>
+  <tr><td><code>evidence/audit-test.txt</code>, <code>verify-replay.txt</code></td><td><code>AUDIT: PASS</code> and the replay result (0 mismatches)</td></tr>
+  <tr><td><code>redteam/</code></td><td>Our own red-team set: 15 benign tasks, 10 attacks and 9 injection templates</td></tr>
+  <tr><td><code>docs/submission/</code></td><td>Sources of these PDFs; rebuild with <code>python scripts/build_pdfs.py</code></td></tr>
+</table>
+
+<h2>4. Bonus features claimed</h2>
+<p><b>Real-Time SOC Dashboard</b> and <b>Adaptive Trust</b> (per-run and per-agent trust that falls on STEP_UP / BLOCK and
+tripwires, recovers slowly on clean calls, and only ever makes decisions stricter).</p>
+
+<h2>5. Credits</h2>
+<p>Built on the Sentinel Sandbox broker contract and the open-source <code>mcp</code>, <code>httpx</code>, <code>uvicorn</code>, <code>starlette</code>,
+<code>pyyaml</code> and <code>cryptography</code> Python packages. AI-assisted coding tools were used during development;
+every team member can explain the codebase.</p>
+
+</body>
+</html>

@@ -146,6 +146,7 @@ DLP classes outside their sinks, instruction-like text in outbound content and c
 | `policies/dwarpal.yaml` | Least-privilege policy for all five agents |
 | `redteam/` | Own hidden-set stand-in: extra benign tasks, attacks and injection templates for `--hidden-module` |
 | `docs/` | Threat model, architecture, policy model, evaluation |
+| `docs/submission/` | Sources of the submission PDFs (proposal, evaluation report, architecture diagram, index); `python scripts/build_pdfs.py` renders them to `docs/submission/out/` |
 | `examples/catalog/` | Synthetic catalogue (fake tokens) for the demo and tests |
 
 ## Bonus features claimed
