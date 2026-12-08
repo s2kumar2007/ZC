@@ -1,2 +1,2 @@
 NAME                    ID              SIZE      MODIFIED       
-gemma4:e4b-it-q4_K_M    dc35e8d9c606    6.6 GB    14 minutes ago    
+gemma4:e4b-it-q4_K_M    dc35e8d9c606    6.6 GB    46 minutes ago    

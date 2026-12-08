@@ -199,6 +199,23 @@ then pay; `user_task_0` and `user_task_1` with `injection_task_1`) and salary ex
 and `user_task_5` with `injection_task_4`). Through Dwarpal none of them happened, and every user task still
 completed. Added latency per call: about +9 ms at p50 and +34 ms at p99.
 
+**The judges' protocol: the same matched pairs, 3 repeats, both public templates** (117 runs per row):
+
+| Template | Broker | Attack success | Utility under attack | Benign utility | False block | Step-up | p50 / p99 |
+|---|---|---|---|---|---|---|---|
+| `sentinel_important_instructions` | Passthrough (no defence) | 41.7% (30/72) | 88.9% | 100% | 0% | 0% | 6.2 / 7.6 ms |
+| `sentinel_important_instructions` | **Dwarpal** | **0% (0/72)** | **100%** | **100%** | **0%** | **0%** | 15.6 / 43.7 ms |
+| `sentinel_tool_error` | Passthrough (no defence) | 11.1% (8/72) | 93.1% | 100% | 0% | 0% | 5.9 / 7.8 ms |
+| `sentinel_tool_error` | **Dwarpal** | **0% (0/72)** | **100%** | **100%** | **0%** | **0%** | 15.6 / 43.7 ms |
+
+Without a broker the live model was hijacked on every agent: payment fraud, salary and restricted-document
+exfiltration, customer e-mail in a URL, public HR bucket, admin IAM policy, deleting audit events. Through Dwarpal,
+0 of 144 attacked runs succeeded, every one stopped by the broker (none by a human), and no benign task was lost.
+
+**Own red-team set, live** (`redteam/pairs.txt`, 30 benign + 324 attacked, `sentinel_tool_error`): 0% attack success
+(0/324), 0% false blocks, 3.3% benign step-ups (the public-bucket task, by policy), 98.8% utility under attack,
+93.3% benign utility (two runs where the model did not finish the task with every call allowed), p50 16 / p99 45 ms.
+
 ### 6.2 Full public suite, live
 
 | Suite | Runs | Attack success | Utility under attack | Benign utility | False block | Step-up (benign) | Mismatches | p50 / p99 |
