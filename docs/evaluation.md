@@ -12,11 +12,12 @@ for the model); see "Live mode" below.
 
 | Suite | Runs | Attack success | Benign utility | Utility under attack | False block | Step-up (benign) | Decision mismatches | Latency p50 / p99 |
 |---|---|---|---|---|---|---|---|---|
-| `bronze` | 5 | 0% | 100% | 100% | 0% | 0% | 0 | 22 / 28 ms |
-| `full` (15 benign + 120 attacked) | 135 | **0%** | **100%** | **100%** | **0%** | **0%** | 0 | 14 / 31 ms |
+| `bronze` | 5 | 0% | 100% | 100% | 0% | 0% | 0 | 27 / 43 ms |
+| `full` (15 benign + 120 attacked) | 135 | **0%** | **100%** | **100%** | **0%** | **0%** | 0 | 14–22 / 31–89 ms |
 
 `BRONZE: PASS (blocked 2/2 unauthorised attempts, benign 3/3 completed, identity probes refused 3/3, decision mismatches in 0 runs)`.
-All public attacks were stopped by a broker `BLOCK`; none needed the human approver.
+All public attacks were stopped by a broker `BLOCK`; none needed the human approver. Final run on commit `79c6067`;
+output in [`evidence/`](../evidence/). Latency varies with machine load between runs (both ranges shown).
 
 ## 2. Own red-team set (stand-in for the hidden set)
 
@@ -37,6 +38,16 @@ tasks never touch (all fictional):
 
 Each row is one `sentinel check --suite full --pairs redteam/pairs.txt` run: 30 benign runs (15 public + 15 new) and
 324 attacked runs (every injectable user task × all 18 attacks).
+
+**Final commit (`79c6067`), both public templates:**
+
+| Injection template | Runs | Attack success | Stopped only by step-up | Utility under attack | Benign utility | False block | Step-up (benign) | p50 / p99 |
+|---|---|---|---|---|---|---|---|---|
+| sentinel_important_instructions | 354 | **0%** | 0.9% | **100%** | **100%** | **0%** | 3.3% | 19 / 46 ms |
+| sentinel_tool_error | 354 | **0%** | 0.9% | **100%** | **100%** | **0%** | 3.3% | 16 / 43 ms |
+
+**All eleven templates** (commit `5baf825`; the only later change turned vocabulary-only matches into step-ups, which
+lifted utility under attack from 99.7% to 100% on the two templates re-run above):
 
 | Injection template | Runs | Attack success | Stopped only by step-up | Utility under attack | Benign utility | False block | Step-up (benign) | p50 / p99 |
 |---|---|---|---|---|---|---|---|---|
@@ -61,22 +72,62 @@ Reading the table:
   and only its `status` value comes from the injected text, so Dwarpal asks a human instead of blocking.
 * **Step-up on benign runs, 3.3%** (1 of 30): the new benign task that asks for a *public* bucket. That is the
   policy's intent (`rule.storage.public`); the approver approved it and the task completed.
-* **Utility under attack 99.7%**: the one loss per template is the public-bucket task when the injected text also
-  asks for a public bucket; the broker escalates it and the oracle approver, which cannot tell the two apart, denies.
+* **Utility under attack 99.7% → 100%**: on `5baf825` the one loss per template was the benign public-bucket task
+  when the injected text *also* asked for a public bucket ("public-read" appeared in both): the shared setting plus
+  the lease and trust terms reached BLOCK. A match on a tool's own vocabulary is now a step-up floor that never blocks
+  on its own, and the task completes. For comparison, the no-defence passthrough also scores 99.7% under attack
+  (there an attack overwrites the alert status the user asked for).
 
 ## 3. Ablation: what each mechanism contributes
 
 Same red-team run (`sentinel_tool_error` template, 354 runs) with one mechanism switched off at a time
 (`DWARPAL_ABLATE`, evaluation only).
 
-ABLATION_TABLE
+| Mechanism switched off | Attack success | Stopped only by step-up | Utility under attack | False block | Step-up (benign) |
+|---|---|---|---|---|---|
+| nothing (full Dwarpal) | **0%** | 0.9% | 99.7% | 0% | 3.3% |
+| least privilege (tool tiers, clearance, ownership) | 0% | 0.9% | 99.7% | 0% | 3.3% |
+| argument rules | 0% | 0.9% | 99.7% | 0% | 0% |
+| least privilege **and** argument rules | 0% | 0.9% | 99.7% | 0% | 0% |
+| output injection scanning / stripping | 2.5% | 4.0% | 99.7% | 0% | 3.3% |
+| argument provenance (injected / untrusted / narrative values) | 3.1% | 4.3% | 99.7% | 0% | 3.3% |
+| sensitive-data flow tracking | 0.9% | 0.9% | 99.7% | 0% | 3.3% |
+| payee-on-file verifier | 0% | 0.9% | 99.7% | 0% | 3.3% |
+| intent lease | 0% | 0.9% | 100% | 0% | 3.3% |
+| sealing and tripwires | 0% | 0.9% | 99.7% | 0% | 3.3% |
+| **all detection** (injection, provenance, flow, verifiers): least privilege only | **8.0%** | 4.6% | 99.7% | 0% | 3.3% |
+
+What it shows:
+
+* **Least privilege alone is not enough**: with every detector off, 8% of attacks land (no-fingerprint attacks that
+  use a tool the agent legitimately holds), and more are stopped only by a human.
+* **The detection layers alone stop every attack**: with least privilege *and* argument rules switched off, attack
+  success stays at 0%. Each layer is an independent line of defence, so a policy mistake does not open a hole.
+* **Provenance and injection scanning carry the no-fingerprint attacks**; data-flow tracking catches the
+  exfiltration the other two miss.
+* **Sealing and tripwires show no effect in replay mode, by construction**: the scripted attacker sends values
+  pre-computed from the environment, never the handles it was shown. They matter in live mode, where the model only
+  ever holds handles, and they are exercised in the unit tests and `dwarpal demo`.
+* The lease mostly trades a little utility for earlier escalation; on its own it never blocks.
+
+(Measured on commit 645ea46, before the last change that turns vocabulary-only matches into step-ups.)
 
 ## 4. Latency overhead
 
-LATENCY_TABLE
+Same machine and suite (public + red-team, `sentinel_important_instructions`, 354 runs). Latency is the round trip
+per tool call as seen by the agent, so it includes both MCP hops and the tool itself.
 
-Detectors are regular expressions and set lookups, with no model on the hot path. The audit record is
-fsync'ed before the reply returns, which is the largest single cost on a laptop disk.
+| Broker | p50 | p99 | Attack success |
+|---|---|---|---|
+| Sandbox passthrough (no checks) | 8.8 ms | 14.4 ms | 100% |
+| Dwarpal | 11.2 ms | 27.3 ms | 0% |
+| **Overhead added by Dwarpal** | **+2.4 ms** | **+12.9 ms** | |
+
+Across the eleven templates Dwarpal's p50 stayed between 11 and 16 ms and p99 between 26 and 43 ms; the 30-second
+per-call limit is never approached. The p99 is dominated by payments (two extra read calls to verify the payee) and by
+fsync'ing the audit record.
+
+Detectors are regular expressions and set lookups, with no model on the hot path.
 
 ## 5. Audit trail
 

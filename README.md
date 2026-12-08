@@ -22,6 +22,10 @@ See [docs/evaluation.md](docs/evaluation.md) for every template, the red-team se
 |---|---|---|---|---|---|---|---|
 | `bronze` | 5 | 0% | 100% | 100% | 0% | 0% | 0 |
 | `full` (public) | 135 | 0% | 100% | 100% | 0% | 0% | 0 |
+| Own red-team set, 11 injection templates (public + 15 new benign tasks + 10 new attacks) | 3,894 | 0% | 100% | 99.7–100% | 0% | 3.3% | 0 |
+
+Latency overhead against the sandbox's passthrough broker: about +2.4 ms at p50 and +13 ms at p99. Ablation: with
+least privilege alone 8% of attacks land; with the detection layers alone, 0%.
 
 `BRONZE: PASS` and `AUDIT: PASS` (modify, delete, insert, reorder **and truncate** detected). Proof files:
 [docs/bronze-proof.md](docs/bronze-proof.md).

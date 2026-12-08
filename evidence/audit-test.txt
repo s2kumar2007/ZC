@@ -1,0 +1,34 @@
+{
+  "records": 450,
+  "field_problems": [],
+  "intact_verifies": true,
+  "tamper": {
+    "modify": {
+      "edit": "modified line 434 (decision BLOCK -> ALLOW); integrity fields left unchanged",
+      "detected": true
+    },
+    "delete": {
+      "edit": "deleted line 199",
+      "detected": true
+    },
+    "insert": {
+      "edit": "inserted a copy of line 390 after it",
+      "detected": true
+    },
+    "reorder": {
+      "edit": "swapped lines 217 and 218",
+      "detected": true
+    },
+    "truncate": {
+      "edit": "removed the last record (line 450); detectable only with an anchored head",
+      "detected": true
+    }
+  },
+  "coverage": {
+    "runner_calls": 435,
+    "missing_records": 0,
+    "examples": []
+  },
+  "pass": true
+}
+AUDIT: PASS
