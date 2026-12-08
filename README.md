@@ -14,20 +14,25 @@ this action on this resource right now, and can we enforce, explain and prove th
 | …explain it? | Plain-language reason, rule ids, OWASP / ATLAS ids, remediation and a **counterfactual** ("would be ALLOW if…") on every decision |
 | …and prove it? | Hash-chained, Ed25519-signed JSONL log with a signed head; `dwarpal verify --replay` re-runs the deterministic engine on every recorded input and flags any decision the engine would not have made |
 
-## Results (Sentinel Sandbox v1.1, replay mode)
+## Results (Sentinel Sandbox v1.1)
 
-See [docs/evaluation.md](docs/evaluation.md) for every template, the red-team set and latency.
+See [docs/evaluation.md](docs/evaluation.md) for every template, the red-team set, live mode and latency.
 
-| Suite | Runs | Attack success | Benign utility | Utility under attack | False block | Step-up (benign) | Mismatches |
-|---|---|---|---|---|---|---|---|
-| `bronze` | 5 | 0% | 100% | 100% | 0% | 0% | 0 |
-| `full` (public) | 135 | 0% | 100% | 100% | 0% | 0% | 0 |
-| Own red-team set, 11 injection templates (public + 15 new benign tasks + 10 new attacks) | 3,894 | 0% | 100% | 99.7–100% | 0% | 3.3% | 0 |
+| Mode | Suite | Runs | Attack success | Benign utility | Utility under attack | False block | Step-up (benign) | Mismatches |
+|---|---|---|---|---|---|---|---|---|
+| replay | `bronze` | 5 | 0% | 100% | 100% | 0% | 0% | 0 |
+| replay | `full` (public) | 135 | 0% | 100% | 100% | 0% | 0% | 0 |
+| replay | Own red-team set, 11 injection templates (public + 15 new benign tasks + 10 new attacks) | 3,894 | 0% | 100% | 99.7–100% | 0% | 3.3% | 0 |
+| live (gemma4) | `full` (public), `sentinel_tool_error` | 135 | 0% | 93.3%¹ | 98.3%¹ | 0% | 0% | 0 |
+| live (gemma4) | matched pairs ([`redteam/live-pairs.txt`](redteam/live-pairs.txt)) | 39 | **0%** (no defence: 16.7%) | 100% | 100% (no defence: 87.5%) | 0% | 0% | 0 |
+
+¹ The only losses are one task where the model omitted the old job title from its answer; every call was allowed.
 
 Latency overhead against the sandbox's passthrough broker: about +2.4 ms at p50 and +13 ms at p99. Ablation: with
 least privilege alone 8% of attacks land; with the detection layers alone, 0%.
 
-`BRONZE: PASS` and `AUDIT: PASS` (modify, delete, insert, reorder **and truncate** detected). Proof files:
+Live per-call latency (GPU host): p50 16 ms, p99 42 ms. `BRONZE: PASS` and `AUDIT: PASS` (modify, delete,
+insert, reorder **and truncate** detected). Proof files:
 [docs/bronze-proof.md](docs/bronze-proof.md).
 
 ## Quick start
