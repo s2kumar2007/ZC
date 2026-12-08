@@ -10,6 +10,7 @@
   dwarpal policy preview FILE [--log]   replay recent decisions under a candidate policy; show what would change
   dwarpal approver-key FILE             create (or show) an approver key; prints the public key for the broker
   dwarpal approve-tool TOOL DIGEST      sign an approval of a changed tool definition (--key, --approver)
+  dwarpal witness LOG --key K --out F   co-sign the audit log from a separate process (see dwarpal/witness.py)
 """
 
 from __future__ import annotations
@@ -25,12 +26,20 @@ def _verify(a) -> int:
 
     keys = read_pubkeys(a.log, a.pub, a.pub_hex)
     ok, problems, stats = verify(a.log, keys, replay=a.replay, require_head=not a.no_head)
+    if a.witness:
+        from .witness import verify_witnessed
+
+        wproblems, wstats = verify_witnessed(a.log, a.witness, a.witness_pub or [])
+        problems, stats, ok = problems + wproblems, {**stats, **wstats}, ok and not wproblems
     if a.json:
         print(json.dumps({"ok": ok, "problems": problems, "stats": stats}, indent=2))
     else:
         print(f"{'AUDIT OK' if ok else 'AUDIT TAMPERED'}: {stats['records']} records, decisions {stats['decisions']}")
         if a.replay:
             print(f"replayed {stats['replayed']} decisions, {stats['mismatches']} mismatches")
+        if a.witness:
+            print(f"witness: {stats['witness_checkpoints']} checkpoints, co-signed through seq "
+                  f"{stats['witnessed_through_seq']}, {stats['unwitnessed_records']} newer records not yet witnessed")
         if problems:
             print(f"first problem: {problems[0]}")
             for p in problems[1:20]:
@@ -166,6 +175,23 @@ def _approve_tool(a) -> int:
     return 0
 
 
+def _witness(a) -> int:
+    from .audit import load_or_create_key
+    from .witness import Witness
+
+    try:
+        w = Witness(a.log, a.out, load_or_create_key(a.key), a.pub_hex)
+    except RuntimeError as e:
+        print(f"WITNESS FAILED: {e}", file=sys.stderr)
+        return 2
+    print(f"witness key {w.wkid}; verify with: dwarpal verify {a.log} --witness {a.out} --witness-pub {w.public_hex}",
+          flush=True)
+    try:
+        return w.run(a.interval, once=a.once, echo=lambda m: print(m, flush=True))
+    except KeyboardInterrupt:
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser("dwarpal", description="Dwarpal zero-trust broker for AI agent tool calls")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -181,6 +207,16 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--pub-hex", action="append", help="pin a public key (hex); ignores the .pub sidecar")
     v.add_argument("--no-head", action="store_true", help="do not require the signed head file")
     v.add_argument("--json", action="store_true")
+    v.add_argument("--witness", help="witness checkpoint file: also check the log against it")
+    v.add_argument("--witness-pub", action="append", help="trusted witness public key (hex)")
+
+    wt = sub.add_parser("witness", help="co-sign the audit log from a separate process")
+    wt.add_argument("log")
+    wt.add_argument("--key", required=True, help="witness private key file (created if missing)")
+    wt.add_argument("--out", required=True, help="checkpoint file, kept where the broker cannot write")
+    wt.add_argument("--pub-hex", action="append", help="pin the broker's public key (default: <log>.pub, first run)")
+    wt.add_argument("--interval", type=float, default=5.0, help="seconds between passes")
+    wt.add_argument("--once", action="store_true", help="one pass, then exit")
 
     e = sub.add_parser("export", help="export the audit log for a SIEM")
     e.add_argument("log")
@@ -241,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
         return _view(a)
     if a.cmd == "explain":
         return _explain(a)
+    if a.cmd == "witness":
+        return _witness(a)
     if a.cmd == "approver-key":
         return _approver_key(a)
     if a.cmd == "approve-tool":

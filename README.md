@@ -327,7 +327,7 @@ Validate with `dwarpal policy check`, and see what a change would do before it g
 
 ## Threat coverage
 
-Twenty threats mapped to controls and audit evidence in [docs/threat-model.md](docs/threat-model.md), with OWASP LLM
+Twenty-three threats and 67 controls mapped to code, tests and audit evidence in [docs/threat-model.md](docs/threat-model.md), with OWASP LLM
 Top 10, OWASP Agentic and MITRE ATLAS ids on every decision.
 
 | Area | Threats | Primary controls |
@@ -383,6 +383,11 @@ dwarpal serve                          run the broker
 dwarpal demo [--keep DIR]              offline demonstration
 dwarpal verify LOG [--replay]          exit 0 if intact; prints the first bad record otherwise
                 [--pub-hex HEX]        pin the public key instead of trusting the .pub sidecar
+                [--witness F --witness-pub HEX]  also check the log against the witness's co-signed checkpoints
+dwarpal witness LOG --key K --out F    co-sign the log from a separate process with its own key, so a stolen
+                [--interval 5] [--once]  broker key cannot rewrite history; keep F where the broker cannot write
+dwarpal approver-key FILE              create an approver key for re-approving changed tools
+dwarpal approve-tool TOOL DIGEST --key K --approver NAME   sign an approval of a changed tool definition
 dwarpal export LOG --format ocsf|ecs   SIEM export (NDJSON, or --array)
 dwarpal view LOG [--run ID] [--decision BLOCK]
 dwarpal explain LOG SEQ                full explanation and counterfactual analysis of one decision
