@@ -60,8 +60,8 @@ claude mcp add --transport http dwarpal http://127.0.0.1:8200/mcp     # then run
 
 **With the agent's token**, for scripts and apps without OAuth, send `Authorization: Bearer <agent token>`.
 
-**Web and phone apps**, such as Claude and ChatGPT, connect from their own cloud, so they need a public HTTPS address:
-put a reverse proxy in front, set `DWARPAL_PUBLIC_URL=https://dwarpal.yourcompany.com`, and add
+**Web and phone apps**, such as Claude and ChatGPT, connect from their own cloud, so they need a public HTTPS address.
+For a ready-made server setup, see [deploy.md](deploy.md). By hand: put a reverse proxy in front, set `DWARPAL_PUBLIC_URL=https://dwarpal.yourcompany.com`, and add
 `https://dwarpal.yourcompany.com/mcp` as a custom connector. The dashboard is then public too, protected by sign-in;
 limit `/dashboard` to your own network in the proxy if you can, but leave `/oauth/connect` reachable for people
 connecting an app.

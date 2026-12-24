@@ -1,0 +1,13 @@
+# Dwarpal
+DOMAIN {
+	header Strict-Transport-Security "max-age=31536000"
+
+	# To open the dashboard only from your own network, remove the # from the next five lines and put your address in:
+	# @elsewhere {
+	#	path /dashboard*
+	#	not remote_ip 203.0.113.7
+	# }
+	# respond @elsewhere 403
+
+	reverse_proxy 127.0.0.1:8200
+}

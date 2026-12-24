@@ -289,7 +289,8 @@ dwarpal serve --home my-dwarpal                   # sign in to the dashboard to 
 
 Watch first without blocking anything, let `dwarpal suggest` propose a policy, then switch to `mode: enforce`.
 
-Setup guide and current limits: [docs/quickstart.md](docs/quickstart.md). What comes next: [ROADMAP.md](ROADMAP.md).
+Setup guide and current limits: [docs/quickstart.md](docs/quickstart.md). On a server with HTTPS:
+[docs/deploy.md](docs/deploy.md). What comes next: [ROADMAP.md](ROADMAP.md).
 
 ## Quick start (hackathon sandbox)
 

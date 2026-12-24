@@ -16,6 +16,7 @@ from pathlib import Path
 import yaml
 
 from . import access
+from .config import Settings
 from .upstreams import SEP, Router, ServersError, load_servers
 
 READ = {"get", "list", "read", "search", "find", "describe", "show", "view", "query", "count", "lookup", "stat",
@@ -141,6 +142,7 @@ def init(
             print(f"INIT FAILED: server '{name}': {why}", file=sys.stderr)
         return 2
 
+    address = Settings().public_url
     token, credential = access.new_entry(days)
     config = build_config(by_server, agent, credential, domains, "watch" if watch else "enforce")
     home.mkdir(parents=True, exist_ok=True)
@@ -163,11 +165,11 @@ def init(
                 print("            this name is over 64 characters; some model APIs reject it")
     print(f"\nWrote {home}. Review catalog/tools.yaml and policy.yaml, then run:\n"
           f"  dwarpal serve --home {shlex.quote(str(home))}\n\n"
-          f"Point the agent's MCP client at http://127.0.0.1:8200/mcp with these headers:\n"
+          f"Point the agent's MCP client at {address}/mcp with these headers:\n"
           f"  Authorization: Bearer {token}\n"
           f"  X-Sentinel-Agent: {agent}\n"
           f"Apps that support OAuth need only that address: they open a page where you sign in as an approver.\n\n"
-          f"Sign in at http://127.0.0.1:8200/dashboard to approve calls, as '{approver}' with this token:\n"
+          f"Sign in at {address}/dashboard to approve calls, as '{approver}' with this token:\n"
           f"  {approver_token}\n"
           f"Never give the approver token to an agent: it could then approve itself.\n\n"
           f"Save both now, they are not stored and cannot be shown again."

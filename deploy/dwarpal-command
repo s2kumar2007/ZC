@@ -1,0 +1,10 @@
+#!/bin/bash
+# Runs the dwarpal command as the service's own user, with the settings of /etc/dwarpal/env.
+[ "$(id -u)" = 0 ] || { echo "run it with sudo" >&2; exit 1; }
+while IFS= read -r line; do
+  [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && export "$line"
+done < /etc/dwarpal/env
+if [ -f /etc/dwarpal/mcp.json ]; then chown root:dwarpal /etc/dwarpal/mcp.json; chmod 640 /etc/dwarpal/mcp.json; fi
+export HOME=/var/lib/dwarpal
+cd "$HOME" || exit 1
+exec runuser -u dwarpal -- /opt/dwarpal/bin/dwarpal "$@"

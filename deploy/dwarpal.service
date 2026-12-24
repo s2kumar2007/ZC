@@ -1,0 +1,33 @@
+[Unit]
+Description=Dwarpal, security broker for AI agents
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/dwarpal/home/servers.yaml
+
+[Service]
+User=dwarpal
+Environment=HOME=/var/lib/dwarpal PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/dwarpal/env
+WorkingDirectory=/var/lib/dwarpal
+ExecStart=/opt/dwarpal/bin/dwarpal serve --home /var/lib/dwarpal/home
+Restart=on-failure
+RestartSec=3
+SuccessExitStatus=143
+TimeoutStopSec=30
+
+# Tool servers run inside this service too, so they get the same limits.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dwarpal
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
