@@ -29,7 +29,10 @@ def _flag(name: str, default: bool) -> bool:
 @dataclass
 class Settings:
     upstream_url: str = field(default_factory=lambda: _env("SENTINEL_UPSTREAM_URL", "http://127.0.0.1:8100/mcp"))
-    approver_url: str = field(default_factory=lambda: _env("SENTINEL_APPROVER_URL", "http://127.0.0.1:8102/approve"))
+    # one file naming several stdio or HTTP tool servers (see upstreams.py); replaces upstream_url when set
+    servers_file: str = field(default_factory=lambda: _env("DWARPAL_SERVERS"))
+    approver_url: str = field(default_factory=lambda: _env(
+        "SENTINEL_APPROVER_URL", "" if _env("DWARPAL_SERVERS") else "http://127.0.0.1:8102/approve"))
     catalog_dir: str = field(default_factory=lambda: _env("SENTINEL_CATALOG_DIR"))
     host: str = field(default_factory=lambda: _env("SENTINEL_BROKER_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(_env("SENTINEL_BROKER_PORT", "8200")))
@@ -45,6 +48,19 @@ class Settings:
     decide_budget: float = field(default_factory=lambda: float(_env("DWARPAL_DECIDE_BUDGET", "8")))
     # seconds between re-reads of the upstream tool list to detect changed definitions (0: only on tools/list)
     tool_recheck: float = field(default_factory=lambda: float(_env("DWARPAL_TOOL_RECHECK", "30")))
+
+    @classmethod
+    def from_home(cls, home: str | os.PathLike) -> Settings:
+        """Settings for a directory made by `dwarpal init`. It names every file, so the matching file variables
+        are ignored; the rest (host, port, approver, timeouts) still come from the environment."""
+        home = Path(home).resolve()
+        if not (home / "servers.yaml").is_file():
+            raise RuntimeError(f"{home} has no servers.yaml: create it with `dwarpal init {home} --from mcp.json`")
+        return cls(
+            servers_file=str(home / "servers.yaml"), catalog_dir=str(home / "catalog"),
+            policy_path=str(home / "policy.yaml"), audit_log=str(home / "audit" / "audit.jsonl"),
+            audit_key=str(home / "signing.key"), approver_url=_env("SENTINEL_APPROVER_URL"),
+        )
 
     def broker_token(self) -> str:
         """The broker credential: $SENTINEL_BROKER_TOKEN, or a file named by $SENTINEL_BROKER_TOKEN_FILE."""

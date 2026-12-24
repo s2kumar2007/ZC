@@ -17,7 +17,8 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
 from mcp.shared._httpx_utils import create_mcp_http_client
-from mcp.types import CallToolResult, ListToolsResult, TextContent
+from mcp.shared.exceptions import MCPError
+from mcp.types import CONNECTION_CLOSED, CallToolResult, ListToolsResult, TextContent
 
 from . import __version__, identity
 from .audit import AuditLog
@@ -47,6 +48,13 @@ async def wait_for(url: str, seconds: int = 110) -> None:
     raise RuntimeError(f"tool server at {url} not reachable after {seconds}s")
 
 
+def root_cause(e: BaseException) -> str:
+    """The error inside a transport's exception group, which names nothing useful itself."""
+    while isinstance(e, BaseExceptionGroup) and e.exceptions:
+        e = e.exceptions[0]
+    return f"{type(e).__name__}: {e}"
+
+
 class Upstream:
     """The broker's MCP connection to the tool server, kept alive by a supervisor task.
 
@@ -56,13 +64,20 @@ class Upstream:
     because a write may already have executed.
     """
 
-    def __init__(self, url: str, token: str, call_timeout: float = 25.0) -> None:
+    def __init__(
+        self, url: str, token: str = "", call_timeout: float = 25.0, headers: dict | None = None, name: str = "upstream"
+    ) -> None:
         self.url = url
-        self.token = token
+        self.name = name
+        self.headers = dict(headers or {})
+        if token:
+            self.headers["Authorization"] = f"Bearer {token}"
         self.call_timeout = call_timeout
         self.client: Client | None = None
         self.connected = asyncio.Event()
         self.reconnects = 0
+        self.last_error = ""
+        self._dropped = asyncio.Event()
         self._task: asyncio.Task | None = None
 
     async def start(self, wait: float = 120.0) -> None:
@@ -75,22 +90,27 @@ class Upstream:
             with contextlib.suppress(BaseException):
                 await self._task
 
+    def open(self) -> Client:
+        return Client(streamable_http_client(self.url, http_client=create_mcp_http_client(headers=self.headers)))
+
     async def _supervise(self) -> None:
         delay = 0.5
         while True:
             try:
-                http = create_mcp_http_client(headers={"Authorization": f"Bearer {self.token}"})
-                async with Client(streamable_http_client(self.url, http_client=http)) as client:
+                self._dropped.clear()
+                async with self.open() as client:
                     self.client = client
                     self.connected.set()
                     delay = 0.5
-                    await asyncio.Event().wait()  # hold the connection until it fails or we are cancelled
+                    await self._dropped.wait()  # hold the connection until it fails or we are cancelled
+                raise ConnectionError("connection closed by the tool server")
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001  (ExceptionGroup from the transport's task group)
                 if self.connected.is_set():
                     self.reconnects += 1
-                print(f"dwarpal: upstream connection lost ({type(e).__name__}); reconnecting", flush=True)
+                self.last_error = root_cause(e)
+                print(f"dwarpal: {self.name} connection lost ({self.last_error}); reconnecting", flush=True)
             finally:
                 self.client = None
                 self.connected.clear()
@@ -104,12 +124,33 @@ class Upstream:
         return self.client
 
     async def call_tool(self, tool: str, args: dict, meta: dict):
-        client = await self.get()
-        return await asyncio.wait_for(client.call_tool(tool, args, meta=meta), self.call_timeout)
+        return await self._request(lambda client: client.call_tool(tool, args, meta=meta))
 
-    async def list_tools(self):
+    async def list_tools(self, cursor: str | None = None):
+        # never from the client cache: its lifetime is set by the tool server, which could hide a changed definition
+        return await self._request(lambda client: client.list_tools(cursor=cursor, cache_mode="bypass"))
+
+    async def all_tools(self) -> list:
+        """The complete tool list, following pagination."""
+        tools, cursor, seen = [], None, set()
+        while True:
+            page = await self.list_tools(cursor)
+            tools += page.tools
+            cursor = page.next_cursor
+            if not cursor:
+                return tools
+            if cursor in seen or len(seen) >= 50:
+                raise RuntimeError("the tool list does not end")
+            seen.add(cursor)
+
+    async def _request(self, send):
         client = await self.get()
-        return await asyncio.wait_for(client.list_tools(), self.call_timeout)
+        try:
+            return await asyncio.wait_for(send(client), self.call_timeout)
+        except MCPError as e:
+            if e.error.code == CONNECTION_CLOSED and client is self.client:
+                self._dropped.set()  # a child process that exits closes quietly: tell the supervisor to restart it
+            raise
 
 
 def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
@@ -142,7 +183,14 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
 
     policy = PolicyStore(settings.policy_path, on_reload=on_reload)
     holder["policy"] = policy
-    upstream = Upstream(settings.upstream_url, settings.broker_token())
+    router = upstream = None
+    if settings.servers_file:
+        from .upstreams import Router, load_servers
+
+        router = Router(load_servers(settings.servers_file))
+    else:
+        upstream = Upstream(settings.upstream_url, settings.broker_token())
+    pinned_servers: set[str] = set()
 
     async def upstream_call(tool: str, args: dict, agent: str) -> tuple[str, bool]:
         result = await upstream.call_tool(tool, args, meta={AGENT_META_KEY: agent})
@@ -153,7 +201,7 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         catalog,
         policy,
         audit,
-        upstream_call,
+        router.call if router is not None else upstream_call,
         settings.approver_url,
         approver_timeout=settings.approver_timeout,
         decide_budget=settings.decide_budget,
@@ -175,8 +223,24 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         }
     )
 
+    async def fresh_router_tools() -> list:
+        """The current tools of every server that is up. A server seen for the first time (it was down when the
+        broker started) is pinned now; one that reconnects is compared with its existing pins."""
+        by_server = await router.tools_by_server()
+        for name, tools in by_server.items():
+            if name not in pinned_servers:
+                pinned_servers.add(name)
+                broker.set_tools(tools)
+                print(f"dwarpal: {name}: connected, {len(tools)} tools pinned", flush=True)
+        return [t for tools in by_server.values() for t in tools]
+
     async def recheck_tools() -> None:
         """Re-read the upstream tool list and compare it with the pinned definitions (rug-pull detection)."""
+        if router is not None:
+            fresh = await fresh_router_tools()
+            for name in broker.check_tools(fresh):
+                print(f"dwarpal: tool {name} changed after pinning; calls to it are now blocked", flush=True)
+            return
         try:
             fresh = await upstream.list_tools()
         except Exception as e:  # noqa: BLE001  (an unreachable tool server shows up on the next call anyway)
@@ -192,19 +256,26 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
 
     @contextlib.asynccontextmanager
     async def lifespan(server) -> AsyncIterator[dict]:
-        await wait_for(settings.upstream_url)
-        await upstream.start()
+        if router is None:
+            await wait_for(settings.upstream_url)
+        connection = router if router is not None else upstream
+        await connection.start()
         task = None
         try:
-            tools = await upstream.list_tools()
-            broker.set_tools(tools.tools)
-            print(f"dwarpal: connected upstream, {len(tools.tools)} tools pinned", flush=True)
+            if router is not None:
+                tools = ListToolsResult(tools=await fresh_router_tools())
+                for name, why in router.failed.items():
+                    print(f"dwarpal: {name}: not available yet ({why}); still retrying", flush=True)
+            else:
+                tools = await upstream.list_tools()
+                broker.set_tools(tools.tools)
+                print(f"dwarpal: connected upstream, {len(tools.tools)} tools pinned", flush=True)
             task = asyncio.create_task(recheck_loop()) if settings.tool_recheck > 0 else None
             yield {"tools": tools}
         finally:
             if task is not None:
                 task.cancel()
-            await upstream.stop()
+            await connection.stop()
 
     def who(ctx) -> identity.Identity:
         headers = ctx.request.headers
@@ -226,6 +297,9 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         headers = ctx.request.headers
         ident = who(ctx)
         run_id = headers.get(RUN_HEADER, "")
+        if not run_id and router is not None and headers.get("mcp-session-id"):
+            # ordinary MCP clients send no run id: one session is one run, not the agent's whole lifetime
+            run_id = f"session:{headers['mcp-session-id']}"
         text, is_error, decision, reason = await broker.handle_call(
             ident, run_id, params.name, params.arguments or {}, headers.get(TASK_HEADER, ""),
             headers.get(DELEGATION_HEADER, ""),
@@ -250,7 +324,7 @@ async def serve(settings: Settings | None = None) -> None:
         routes = routes + metrics_routes(broker)
     app = server.streamable_http_app(host=settings.host, custom_starlette_routes=routes)
     print(
-        f"dwarpal {__version__}: MCP on http://{settings.host}:{settings.port}/mcp -> {settings.upstream_url}; "
+        f"dwarpal {__version__}: MCP on http://{settings.host}:{settings.port}/mcp -> {settings.servers_file or settings.upstream_url}; "
         f"audit {settings.audit_log}; policy {broker.policy.version}",
         flush=True,
     )

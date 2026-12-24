@@ -275,7 +275,20 @@ task lost.
 > (approvals bound to arguments, handle hints, block-and-continue, tool pinning, attack chains, data budgets,
 > delegation, policy preview), which the test suite covers.
 
-## Quick start
+## Use it with your own MCP servers
+
+> **Product branch, early development.** The hackathon submission is frozen on the
+> [`hackathon`](https://github.com/s2kumar2007/ZC/tree/hackathon) branch; the results above were measured there, not on
+> this branch.
+
+```bash
+dwarpal init my-dwarpal --from mcp.json     # connects, lists every tool, writes a starter policy
+dwarpal serve --home my-dwarpal
+```
+
+Setup guide and current limits: [docs/quickstart.md](docs/quickstart.md). What comes next: [ROADMAP.md](ROADMAP.md).
+
+## Quick start (hackathon sandbox)
 
 Requirements: [uv](https://docs.astral.sh/uv/) and Python 3.12 on Linux, macOS or WSL2. (On some Windows hosts the
 sandbox's MCP transport drops connections natively; use WSL2.) Behind a TLS-inspecting proxy, set

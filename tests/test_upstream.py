@@ -32,7 +32,8 @@ class _FakeClient:
     async def call_tool(self, tool, args, meta=None):
         return f"conn{self.n}:{tool}"
 
-    async def list_tools(self):
+    async def list_tools(self, cursor=None, cache_mode="use"):
+        assert cache_mode == "bypass"  # a tool server must not be able to hide a change behind its cache lifetime
         return f"conn{self.n}:tools"
 
 

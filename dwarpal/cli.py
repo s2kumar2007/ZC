@@ -1,6 +1,7 @@
 """dwarpal command line.
 
-  dwarpal serve                         run the broker (configuration from environment variables)
+  dwarpal init DIR --from mcp.json      connect to your MCP servers and write a starter catalogue and policy
+  dwarpal serve [--home DIR]            run the broker (from an init directory, or environment variables)
   dwarpal demo [--keep DIR]             offline demonstration of every mechanism (no sandbox needed)
   dwarpal verify LOG [--replay]         verify the audit log; exit 0 if intact, 1 otherwise
   dwarpal export LOG [--format ocsf]    SIEM export (OCSF API Activity or ECS), NDJSON or a JSON array
@@ -196,7 +197,14 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser("dwarpal", description="Dwarpal zero-trust broker for AI agent tool calls")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("serve", help="run the broker")
+    ini = sub.add_parser("init", help="write a starter configuration for your own MCP servers")
+    ini.add_argument("dir", help="directory to create")
+    ini.add_argument("--from", dest="source", required=True, help="an mcpServers file (JSON or YAML)")
+    ini.add_argument("--agent", default="assistant", help="id of the first agent (default: assistant)")
+    ini.add_argument("--domain", action="append", default=[], help="your organisation's domain (repeatable)")
+    ini.add_argument("--timeout", type=float, default=60.0, help="seconds to wait for each server")
+    sv = sub.add_parser("serve", help="run the broker")
+    sv.add_argument("--home", help="directory made by `dwarpal init`")
     dm = sub.add_parser("demo", help="offline demonstration (no sandbox needed)")
     dm.add_argument("--keep", help="keep the demo's catalogue, policy and audit log in this directory")
 
@@ -261,10 +269,22 @@ def main(argv: list[str] | None = None) -> int:
 
     a = p.parse_args(argv)
     if a.cmd == "serve":
+        from .config import Settings
         from .server import serve
+        from .upstreams import ServersError
 
-        asyncio.run(serve())
+        try:
+            asyncio.run(serve(Settings.from_home(a.home) if a.home else None))
+        except (RuntimeError, ServersError) as e:
+            print(f"SERVE FAILED: {e}", file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            pass
         return 0
+    if a.cmd == "init":
+        from .onboard import init
+
+        return init(a.dir, a.source, a.agent, a.domain, a.timeout)
     if a.cmd == "demo":
         from .demo import run
 
