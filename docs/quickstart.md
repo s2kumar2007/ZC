@@ -45,9 +45,29 @@ approve its own calls.
 dwarpal serve --home my-dwarpal
 ```
 
-Point the MCP client at `http://127.0.0.1:8200/mcp` with the two headers `init` printed, and sign in at
-<http://127.0.0.1:8200/dashboard>. **Remove the servers from the client's own configuration**, or the agent can still
+Sign in at <http://127.0.0.1:8200/dashboard>, then add `http://127.0.0.1:8200/mcp` to your AI app
+([next section](#connect-an-ai-app)). **Remove the servers from the client's own configuration**, or the agent can still
 reach them directly.
+
+### Connect an AI app
+
+**With OAuth (only the address).** The app opens a Dwarpal page. Sign in there with your approver token, choose which
+agent the app acts as, and press Allow. For example, in Claude Code:
+
+```bash
+claude mcp add --transport http dwarpal http://127.0.0.1:8200/mcp     # then run /mcp in Claude Code to sign in
+```
+
+**With the agent's token**, for scripts and apps without OAuth, send `Authorization: Bearer <agent token>`.
+
+**Web and phone apps**, such as Claude and ChatGPT, connect from their own cloud, so they need a public HTTPS address:
+put a reverse proxy in front, set `DWARPAL_PUBLIC_URL=https://dwarpal.yourcompany.com`, and add
+`https://dwarpal.yourcompany.com/mcp` as a custom connector. The dashboard is then public too, protected by sign-in;
+limit `/dashboard` to your own network in the proxy if you can, but leave `/oauth/connect` reachable for people
+connecting an app.
+
+A connection lasts 90 days. End it sooner under **Connected apps** in the dashboard. It also ends when its agent or
+the approver who allowed it is revoked.
 
 ## 5. From watching to protecting
 
@@ -85,7 +105,7 @@ Tokens expire after 90 days (`--days`). Changes apply to a running broker at onc
 |---|---|---|
 | `SENTINEL_BROKER_HOST`, `SENTINEL_BROKER_PORT` | `127.0.0.1`, `8200` | Where it listens |
 | `DWARPAL_HOME` | | Instead of `--home` |
-| `DWARPAL_PUBLIC_URL` | `http://127.0.0.1:8200` | The address people use. Required behind a reverse proxy |
+| `DWARPAL_PUBLIC_URL` | `http://127.0.0.1:8200` | The address people use. Required behind a reverse proxy. `https://`, except on localhost |
 | `DWARPAL_APPROVAL_WAIT`, `DWARPAL_APPROVAL_KEEP` | `45`, `900` | Seconds a call waits; seconds a request or approval lasts |
 | `DWARPAL_ALERT_WEBHOOK` | | Slack-compatible incoming webhook |
 | `DWARPAL_METRICS_TOKEN` | | Turns on Prometheus `/metrics` for this bearer token |
@@ -103,9 +123,9 @@ private, and `state.key` apart from `state.db` if you can. Check the audit log a
 - **One broker per directory.** No high availability yet.
 - **Text only:** images and other content the broker cannot inspect are withheld, with a note to the agent.
 - **Runs:** exposure and send limits are tracked per run, for up to 24 idle hours. Clients that use MCP sessions get
-  one run per session. Newer clients have no session, so they share one run and get stricter over time, and one
-  call waiting for approval holds up that agent's others. Send a different `X-Sentinel-Run` header per task to
+  one run per session. Newer clients have no session, so each connected app (or agent token) is one run that gets
+  stricter over time, and one call waiting for approval holds up that agent's others. Send a different `X-Sentinel-Run` header per task to
   separate them.
 - **The audit log grows without rotation**, and holds call arguments (cards, secrets and government ids masked).
-- **Approvers are equal:** there are no roles, and no SSO. Agents use tokens, not OAuth.
+- **Approvers are equal:** there are no roles, and no company SSO.
 - Tools only: MCP resources and prompts are not forwarded. The old SSE transport is not supported.

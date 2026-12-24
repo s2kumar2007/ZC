@@ -17,6 +17,7 @@ import httpx
 import uvicorn
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared._httpx_utils import create_mcp_http_client
@@ -218,6 +219,10 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         store=open_store(settings.home) if settings.home else None,
     )
     holder["broker"] = broker
+    if settings.home:
+        from .oauth import Provider
+
+        broker.oauth = Provider(broker, broker.store, settings.approvers_file, settings.public_url)
     for fields in holder.pop("pending", []):
         fields["thresholds"] = policy.data.get("thresholds")
         broker.record_event(fields)
@@ -290,8 +295,15 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
                 task.cancel()
             await connection.stop()
 
+    def signed_in(ctx):
+        user = ctx.request.scope.get("user")
+        return user.access_token if broker.oauth is not None and isinstance(user, AuthenticatedUser) else None
+
     def who(ctx) -> identity.Identity:
         headers = ctx.request.headers
+        token = signed_in(ctx)
+        if token is not None:  # already checked by the web layer, which refuses everyone else
+            return identity.confirm(token.subject, headers.get("x-sentinel-agent"), (token.claims or {}).get("app", ""))
         return identity.verify(catalog, headers.get("authorization"), headers.get("x-sentinel-agent"))
 
     async def list_tools(ctx, params) -> ListToolsResult:
@@ -315,6 +327,9 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         if not run_id and router is not None and headers.get("mcp-session-id"):
             # ordinary MCP clients send no run id: one session is one run, not the agent's whole lifetime
             run_id = f"session:{headers['mcp-session-id']}"
+        token = signed_in(ctx)
+        if not run_id and token is not None and (token.claims or {}).get("connection"):
+            run_id = f"connection:{token.claims['connection']}"  # two people's apps never share one run
         text, is_error, decision, reason = await broker.handle_call(
             ident, run_id, params.name, params.arguments or {}, headers.get(TASK_HEADER, ""),
             headers.get(DELEGATION_HEADER, ""),
@@ -326,10 +341,17 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
     return server, broker, settings
 
 
-def make_app(server: Server, settings: Settings, routes: list):
+def make_app(server: Server, settings: Settings, routes: list, oauth=None):
     """The web app. On a loopback address only known Host headers are accepted (DNS rebinding protection), so a
     reverse proxy's public name has to be one of them."""
     public = urlsplit(settings.public_url)
+    sign_in: dict = {}
+    if oauth is not None:
+        from .oauth import check_public_url
+
+        check_public_url(settings.public_url)
+        sign_in = {"auth": oauth.settings(), "auth_server_provider": oauth, "token_verifier": oauth}
+        routes = [*routes, *oauth.routes()]
     security = None
     if settings.host in ("127.0.0.1", "localhost", "::1"):
         local = ("127.0.0.1:*", "localhost:*", "[::1]:*")
@@ -338,7 +360,8 @@ def make_app(server: Server, settings: Settings, routes: list):
             allowed_hosts=[*local, public.netloc],
             allowed_origins=[*(f"http://{h}" for h in local), f"{public.scheme}://{public.netloc}"],
         )
-    return server.streamable_http_app(host=settings.host, custom_starlette_routes=routes, transport_security=security)
+    return server.streamable_http_app(host=settings.host, custom_starlette_routes=routes, transport_security=security,
+                                      **sign_in)
 
 
 def lock_home(home: str):
@@ -376,7 +399,7 @@ async def _serve(settings: Settings | None) -> None:
         from .metrics import routes as metrics_routes
 
         routes = routes + metrics_routes(broker)
-    app = make_app(server, settings, routes)
+    app = make_app(server, settings, routes, broker.oauth)
     print(
         f"dwarpal {__version__}: MCP on http://{settings.host}:{settings.port}/mcp -> {settings.servers_file or settings.upstream_url}; "
         f"audit {settings.audit_log}; policy {broker.policy.version}",

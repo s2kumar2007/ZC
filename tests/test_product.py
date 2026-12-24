@@ -141,8 +141,8 @@ def test_watch_mode_blocks_nothing_and_records_what_it_would_do(home):  # noqa: 
                 assert decision == "MONITOR" and text.startswith("notes:delete_note")
             await call(client, "notes__send_note", {"to": "a@b.example", "body": "hi"})
             card = (await call(client, "notes__get_card"))[1]
-            async with connect("wrong") as stranger:  # an unidentified caller is refused in every mode
-                assert (await call(stranger, "notes__read_note"))[0] == "BLOCK"
+            async with browser(connect) as stranger:  # an unidentified caller is refused in every mode
+                assert (await stranger.post("/mcp", json={})).status_code == 401
             return card
 
     assert asyncio.run(scenario()) == "card 4111 1111 1111 1111"  # not sealed
@@ -182,6 +182,9 @@ def test_tokens_are_rotated_revoked_and_expire_while_running(home, capsys):  # n
     agents = home / "catalog" / "agents.yaml"
 
     async def works(connect, token, agent="assistant"):
+        async with browser(connect) as web:
+            if (await web.post("/mcp", json={}, headers={"Authorization": f"Bearer {token}"})).status_code == 401:
+                return False
         async with connect(token, agent=agent) as client:
             return (await call(client, "notes__read_note"))[0] != "BLOCK"
 
@@ -284,7 +287,8 @@ def test_only_the_configured_public_name_is_served(home, monkeypatch):  # noqa: 
     async def scenario():
         async with running(home) as (_, connect), browser(connect) as web:
             async def status(host):
-                return (await web.post("/mcp", json={}, headers={"Host": host})).status_code
+                return (await web.post("/mcp", json={}, headers={
+                    "Host": host, "Authorization": f"Bearer {tokens(home)['agent']}"})).status_code
             reply = await sign_in(web, tokens(home)["approver"])
             return await status("dwarpal.corp.example"), await status("evil.example"), reply.headers["set-cookie"]
 

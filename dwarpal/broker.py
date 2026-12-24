@@ -115,6 +115,7 @@ class Broker:
         if approvals is not None:
             approvals.on_new(lambda info: self._push({"kind": "approval_request", "agent": info["agent"]}))
         self.store = store
+        self.oauth = None  # the sign-in provider, set by the server when it runs from a home
         self.vault = StoredVault(store) if store is not None else seal.Vault()
         self.runs: dict[str, RunState] = {}
         self.agent_trust: dict[str, float] = {}
@@ -1067,6 +1068,7 @@ class Broker:
             "decision": decision,
             "reason": exp["reason"],
             "claimed_agent": call.identity.claimed,
+            "via": call.identity.via,
             "on_behalf_of": list(call.delegators),
             "args": _redact(call.args),
             "resource": call.resource,
@@ -1132,7 +1134,7 @@ class Broker:
         event = {
             k: rec.get(k)
             for k in ("seq", "ts", "kind", "run_id", "agent", "tool", "decision", "reason", "risk_score", "trust_score",
-                      "policy_ids", "counterfactual", "executed", "approved", "enforced", "classification", "policy_version",
+                      "policy_ids", "counterfactual", "executed", "approved", "enforced", "via", "classification", "policy_version",
                       "on_behalf_of", "action", "resource", "latency_ms", "taxonomy", "signals", "remediation",
                       "agent_trust", "input_digest", "prev_hash", "hash", "kid")
         }

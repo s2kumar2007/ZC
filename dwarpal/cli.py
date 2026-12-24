@@ -199,6 +199,7 @@ def _access(a) -> int:
     from pathlib import Path
 
     from . import access
+    from .store import StateStore
 
     path = Path(a.home) / ("catalog/agents.yaml" if a.cmd == "agent" else "approvers.yaml")
     try:
@@ -212,6 +213,12 @@ def _access(a) -> int:
             raise access.AccessError(f"give the {a.cmd}'s name")
         if a.action == "revoke":
             access.revoke(path, a.name)
+            if (Path(a.home) / "state.db").exists():
+                store = StateStore(Path(a.home) / "state.db", Path(a.home) / "state.key")
+                ended = store.end_grants(a.cmd, a.name)
+                store.close()
+                if ended:
+                    print(f"disconnected {ended} app(s) that depended on {a.name}")
             print(f"revoked {a.name}; a running broker refuses it from now on")
             return 0
         token = access.add(path, a.name, a.days, replace=a.action == "rotate")

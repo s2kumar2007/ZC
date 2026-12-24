@@ -6,6 +6,7 @@ Done on the `product` branch
 - [x] Watch mode, and `dwarpal suggest` to build a policy from real use
 - [x] Approve or deny in the dashboard, personal sign-in, Slack alerts
 - [x] Runs, sealed values and tool pins survive a restart (SQLite, encrypted)
+- [x] OAuth sign-in, so AI apps connect with only the address
 - [x] Hashed, expiring, revocable tokens for agents and approvers
 
 Before the first paying customer
@@ -14,6 +15,7 @@ Before the first paying customer
 - [ ] Outside security review
 - [ ] Audit log rotation and a retention setting
 - [ ] Container image
+- [ ] Try the Claude and ChatGPT apps against a public HTTPS deployment
 
 When a customer needs it
 

@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS runs(run TEXT PRIMARY KEY, last_seen REAL NOT NULL, d
 CREATE TABLE IF NOT EXISTS sealed(hid TEXT PRIMARY KEY, run TEXT NOT NULL, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS sealed_run ON sealed(run);
 CREATE TABLE IF NOT EXISTS agents(agent TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, created REAL NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, client TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pins(tool TEXT PRIMARY KEY, digest TEXT NOT NULL, definition TEXT NOT NULL);
 """
 
@@ -126,6 +128,42 @@ class StateStore:
 
     def load_agents(self) -> dict[str, dict]:
         return {a: json.loads(d) for a, d in self._rows("SELECT agent,data FROM agents")}
+
+    # ---- connected apps (OAuth)
+    def save_client(self, client_id: str, created: float, data: str) -> None:
+        self._write("INSERT OR REPLACE INTO clients VALUES(?,?,?)", client_id, created,
+                    self._encrypt(f"client:{client_id}", data))
+
+    def load_client(self, client_id: str) -> str | None:
+        rows = self._rows("SELECT data FROM clients WHERE id=?", client_id)
+        return self._decrypt(f"client:{client_id}", rows[0][0]) if rows else None
+
+    def room_for_client(self, limit: int, older_than: float) -> bool:
+        """Make room by dropping the oldest registrations nobody ever connected."""
+        with self._lock:
+            extra = self._db.execute("SELECT COUNT(*) FROM clients").fetchone()[0] - limit + 1
+            if extra <= 0:
+                return True
+            dropped = self._db.execute(
+                "DELETE FROM clients WHERE id IN (SELECT id FROM clients WHERE created<? AND id NOT IN "
+                "(SELECT client FROM grants) ORDER BY created LIMIT ?)", (older_than, extra)).rowcount
+            return dropped >= extra
+
+    def save_grant(self, grant: dict) -> None:
+        self._write("INSERT OR REPLACE INTO grants VALUES(?,?,?)", grant["id"], grant["client_id"], json.dumps(grant))
+
+    def grants(self) -> list[dict]:
+        return [json.loads(d) for (d,) in self._rows("SELECT data FROM grants")]
+
+    def delete_grant(self, grant_id: str) -> None:
+        self._write("DELETE FROM grants WHERE id=?", grant_id)
+
+    def end_grants(self, key: str, name: str) -> int:
+        """Forget every connection of a revoked agent or approver, so re-adding the name does not revive it."""
+        gone = [g["id"] for g in self.grants() if g[key] == name]
+        for grant_id in gone:
+            self.delete_grant(grant_id)
+        return len(gone)
 
     # ---- pinned tool definitions
     def save_pin(self, tool: str, digest: str, definition: str) -> None:

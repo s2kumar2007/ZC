@@ -109,6 +109,16 @@ def routes(broker, settings) -> list[Route]:
             return JSONResponse({"ok": False}, 400)
         return JSONResponse({"ok": ok})
 
+    async def disconnect(request: Request):
+        name = acting(request)
+        if name is None or broker.oauth is None:
+            return deny()
+        try:
+            grant = str((await request.json())["id"])
+        except (ValueError, KeyError, TypeError):
+            return JSONResponse({"ok": False}, 400)
+        return JSONResponse({"ok": broker.oauth.disconnect(grant, f"by {name}")})
+
     def changed_tools() -> list[dict]:
         def shown(tool) -> str:
             return json.dumps({"description": tool.description, "input_schema": tool.input_schema}, indent=2) if tool else ""
@@ -139,6 +149,7 @@ def routes(broker, settings) -> list[Route]:
                 "mode": broker.pol()["mode"],
                 "user": approver(request) if approvers else None,
                 "approvals": broker.approvals.pending() if broker.approvals is not None else [],
+                "connections": broker.oauth.connections() if approvers and broker.oauth is not None else [],
                 "changed_tools": changed_tools() if approvers else [],
                 "trust": broker.agent_trust,
                 "agents": sorted(set(broker.catalog.agents()) | set(broker.agent_trust)),
@@ -216,6 +227,7 @@ def routes(broker, settings) -> list[Route]:
         Route("/dashboard/api/logout", logout, methods=["POST"]),
         Route("/dashboard/api/approvals", decide, methods=["POST"]),
         Route("/dashboard/api/tools", accept_tool, methods=["POST"]),
+        Route("/dashboard/api/connections", disconnect, methods=["POST"]),
     ] if approvers else []
     return signed_in + [
         Route("/dashboard", page),
@@ -325,6 +337,7 @@ nav{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--surface)
   font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .ask .acts{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.ask .btn{min-height:40px}
 .btn.yes{background:var(--allow);border-color:var(--allow);color:var(--surface)}.btn.yes:hover{background:var(--allow);filter:brightness(1.08)}
+.app{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:8px 0}.app b{font-weight:600;overflow-wrap:anywhere}.app .hint{overflow-wrap:anywhere}
 .diff{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media (max-width:760px){.diff{grid-template-columns:1fr}}
 
 /* layout */
@@ -527,6 +540,7 @@ body.d-open #scrim{opacity:1;visibility:visible}
     </div>
     <aside class="side">
       <section class="card reveal" style="--i:11"><div class="card-h"><h2>Agent trust</h2><span class="hint">adaptive, 0–1</span></div><div class="card-b" id="gauges"></div></section>
+      <section class="card reveal" style="--i:12" id="appcard" hidden><div class="card-h"><h2>Connected apps</h2></div><div class="card-b" id="apps"></div></section>
       <section class="card reveal" style="--i:12"><div class="card-h"><h2>Audit integrity</h2><span class="hint" id="integago"></span></div>
         <div class="card-b"><div class="integ" id="integ"><div class="shield"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
           <div><div class="st" id="integst">Not verified yet</div><div class="d" id="integd">Hash chain, every signature, the signed head and a replay of every decision.</div></div></div>
@@ -674,9 +688,13 @@ function renderTodo(s){const asks=s.approvals||[],tools=s.changed_tools||[],key=
 $("todo").addEventListener("click",async e=>{const b=e.target.closest("button");if(!b)return;b.closest(".acts").querySelectorAll("button").forEach(x=>x.disabled=true);
   const r=b.dataset.ask?await post("/dashboard/api/approvals",{id:b.dataset.ask,approve:!!b.dataset.ok}):await post("/dashboard/api/tools",{tool:b.dataset.tool,digest:b.dataset.digest});
   toast(!r.ok?"Already decided, expired or changed again":b.dataset.ask?(b.dataset.ok?"Approved for one call":"Denied"):"New version accepted");todoKey="";refresh()});
+let appKey="";
+function renderApps(s){const l=s.connections||[],key=JSON.stringify(l.map(c=>c.id));$("appcard").hidden=!s.user;if(key===appKey&&$("apps").innerHTML)return;appKey=key;
+  $("apps").innerHTML=l.map(c=>`<div class="app"><div><b>${esc(c.app)}</b><div class="hint">${esc(c.host)} · acts as ${esc(c.agent)} · allowed by ${esc(c.approver)} · until ${new Date(c.expires*1000).toLocaleDateString()}</div></div><button class="btn" data-app="${esc(c.id)}">Disconnect</button></div>`).join("")||'<div class="hint">None yet. Add this server\'s /mcp address in an AI app to connect it.</div>'}
+$("apps").addEventListener("click",async e=>{const b=e.target.closest("button");if(!b)return;b.disabled=true;const r=await post("/dashboard/api/connections",{id:b.dataset.app});toast(r.ok?"Disconnected":"Already disconnected");appKey="?";refresh()});
 async function signOut(){await post("/dashboard/api/logout",{});location.reload()}
 async function refresh(){const res=await fetch(api("/dashboard/api/state"));if(res.status===401){location.reload();return {events:[]}}
-  const s=await res.json();const st=s.stats;$("watch").style.display=s.mode==="watch"?"block":"none";$("out").hidden=!s.user;renderTodo(s);
+  const s=await res.json();const st=s.stats;$("watch").style.display=s.mode==="watch"?"block":"none";$("out").hidden=!s.user;renderTodo(s);renderApps(s);
   count($("k-calls"),st.calls||0);for(const k of [...KEYS,"sealed","tripwires"])count($("k-"+k),st[k]||0);
   $("p-BLOCK").textContent=st.calls?Math.round((st.BLOCK||0)/st.calls*100)+"%":"0%";
   $("pver").textContent=s.policy.version+(s.policy.error?" · reload rejected":"");$("dver").textContent=s.policy.version;

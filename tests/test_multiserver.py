@@ -3,11 +3,13 @@
 import asyncio
 import contextlib
 import json
+import os
 import re
 import socket
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 import uvicorn
 import yaml
@@ -59,9 +61,11 @@ async def running(home, wait=0.2):
         port = s.getsockname()[1]
     settings = Settings.from_home(home)
     settings.port, settings.tool_recheck, settings.approval_wait = port, 0, wait
+    if "DWARPAL_PUBLIC_URL" not in os.environ:
+        settings.public_url = f"http://127.0.0.1:{port}"
     mcp_server, broker, _ = server.build(settings)
     web = uvicorn.Server(uvicorn.Config(
-        server.make_app(mcp_server, settings, dashboard_routes(broker, settings)), port=port, log_level="error"))
+        server.make_app(mcp_server, settings, dashboard_routes(broker, settings), broker.oauth), port=port, log_level="error"))
     task = asyncio.create_task(web.serve())
     while not web.started:
         assert not task.done(), "the broker did not start"
@@ -114,9 +118,14 @@ def test_a_tool_with_an_output_schema_still_works(home):
 
 def test_a_wrong_token_gets_nothing(home):
     async def scenario():
-        async with running(home) as (_, connect), connect("wrong") as client:
-            assert (await client.list_tools()).tools == []
-            assert (await call(client, "notes__read_note", {"id": "1"}))[0] == "BLOCK"
+        async with running(home) as (broker, connect):
+            for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Bearer dwa_wrong"}):
+                async with httpx.AsyncClient() as web:
+                    r = await web.post(connect.url, json={}, headers=headers)
+                assert r.status_code == 401 and "oauth-protected-resource" in r.headers["www-authenticate"]
+            assert [e["kind"] for e in broker.events].count("auth") == 1
+            async with connect(agent="someone-else") as client:  # a valid token, claiming another name
+                assert (await call(client, "notes__read_note", {"id": "1"}))[0] == "BLOCK"
 
     asyncio.run(scenario())
 
@@ -271,10 +280,10 @@ def test_http_servers_and_the_single_server_mode_still_connect(home, monkeypatch
             single = server.Upstream(url, token)
             await single.start(20)
             try:
-                listed = (await single.list_tools()).tools  # no agent claim: connected, but shown nothing
+                listed = (await single.list_tools()).tools  # the token alone says which agent it is
             finally:
                 await single.stop()
             return routed, listed
 
     routed, listed = asyncio.run(scenario())
-    assert routed.startswith("notes:read_note") and listed == []
+    assert routed.startswith("notes:read_note") and "notes__read_note" in {t.name for t in listed}
