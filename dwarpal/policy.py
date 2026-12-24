@@ -19,9 +19,12 @@ import yaml
 
 from .catalog import CLASSES
 
+MODES = ("enforce", "watch")
 ACTIONS = ("ALLOW", "MONITOR", "STEP_UP", "BLOCK")
 
 DEFAULTS: dict = {
+    # watch: decide and record everything, but refuse and change nothing (except unidentified callers)
+    "mode": "enforce",
     "thresholds": {"monitor": 0.25, "step_up": 0.5, "block": 0.8},
     "defaults": {
         "unknown_resource_class": "Internal",
@@ -74,6 +77,8 @@ def validate(data: dict) -> dict:
     if not isinstance(data.get("agents"), dict) or not data["agents"]:
         raise PolicyError("policy needs an 'agents' mapping with at least one agent")
     pol = _merge(DEFAULTS, data)
+    if pol["mode"] not in MODES:
+        raise PolicyError(f"mode must be one of {MODES}")
     th = pol["thresholds"]
     if not 0 <= th["monitor"] <= th["step_up"] <= th["block"] <= 1:
         raise PolicyError("thresholds must satisfy 0 <= monitor <= step_up <= block <= 1")

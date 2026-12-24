@@ -24,12 +24,14 @@ from dataclasses import dataclass, field, replace
 import httpx
 
 from . import engine, explain, injection, provenance, seal, toolapproval, verifiers
+from .approvals import ApprovalQueue, readable
 from .audit import AuditLog
 from .catalog import CLASSES, Catalog, class_rank
 from .identity import Identity
 from .normalize import normalize
 from .policy import PolicyStore
 from .provenance import RunState, atoms, contains_phrase
+from .store import RETENTION, StateStore, StoredVault
 
 UpstreamCall = Callable[[str, dict, str], Awaitable[tuple[str, bool]]]
 STRIP_MARKER = "[dwarpal: removed suspected injected instructions]"
@@ -99,6 +101,8 @@ class Broker:
         approver_url: str | None,
         approver_timeout: float = 25.0,
         decide_budget: float = 8.0,
+        approvals: ApprovalQueue | None = None,
+        store: StateStore | None = None,
     ) -> None:
         self.catalog = catalog
         self.policy = policy
@@ -107,10 +111,19 @@ class Broker:
         self.approver_url = approver_url or None
         self.approver_timeout = approver_timeout
         self.decide_budget = decide_budget
-        self.vault = seal.Vault()
+        self.approvals = approvals  # the built-in queue; without it, approver_url is asked
+        if approvals is not None:
+            approvals.on_new(lambda info: self._push({"kind": "approval_request", "agent": info["agent"]}))
+        self.store = store
+        self.vault = StoredVault(store) if store is not None else seal.Vault()
         self.runs: dict[str, RunState] = {}
         self.agent_trust: dict[str, float] = {}
         self.agent_egress: dict[str, deque] = {}  # agent -> (time, bytes, class rank) of recent sends
+        for name, saved in (store.load_agents() if store is not None else {}).items():
+            self.agent_trust[name] = saved["trust"]
+            self.agent_egress[name] = deque((tuple(e) for e in saved["egress"]), maxlen=2000)
+        self.saved_pins = store.load_pins() if store is not None else {}
+        self.tool_changed: dict[str, object] = {}  # untrusted tool -> the definition it now serves
         self.events: deque = deque(maxlen=500)
         self.subscribers: set[asyncio.Queue] = set()
         self.stats = {"calls": 0, "ALLOW": 0, "MONITOR": 0, "STEP_UP": 0, "BLOCK": 0, "tripwires": 0, "sealed": 0}
@@ -144,12 +157,31 @@ class Broker:
         for t in tools:
             if t.name in self.tool_pins:
                 continue
+            saved = self.saved_pins.get(t.name)
+            if saved is not None and saved[0] != tool_digest(t):
+                # it changed while the broker was off: keep the old pin, so check_tools blocks the new definition
+                self.tool_pins[t.name] = saved[0]
+                self.tool_defs[t.name] = type(t).model_validate_json(saved[1])
+                continue
             self.tool_pins[t.name] = tool_digest(t)
             self.tool_defs[t.name] = t
+            self._save_pin(t)
             res = injection.analyze(getattr(t, "description", "") or "", th)
             if res.spans or res.score >= th:
                 self._tool_event(t.name, "MONITOR", f"tool {t.name}: description reads like instructions to the "
                                  f"model at startup ({', '.join(res.names)}); pinned, review it")
+
+    def _save_pin(self, tool) -> None:
+        if self.store is not None:
+            self.store.save_pin(tool.name, tool_digest(tool), tool.model_dump_json(by_alias=True))
+
+    def accept_tool(self, name: str, digest: str, by: str) -> bool:
+        """An approver accepts a changed definition in the dashboard. It must be exactly the one they were shown."""
+        tool = self.tool_changed.get(name)
+        if tool is None or name not in self.tool_drift or tool_digest(tool) != digest:
+            return False
+        self._reapprove(tool, digest, {"approver": by, "kid": "dashboard", "digest": digest})
+        return True
 
     def check_tools(self, tools: list) -> list[str]:
         """Compare a fresh upstream tool list with the pins. A changed definition (a rug pull, or hidden
@@ -165,6 +197,7 @@ class Broker:
             digest = tool_digest(t)
             if pin == digest and t.name not in self.tool_drift:
                 continue
+            self.tool_changed[t.name] = t
             approval = self.tool_approvals.find(t.name, digest)
             if approval is not None:
                 self._reapprove(t, digest, approval)
@@ -191,6 +224,8 @@ class Broker:
         """Pin a changed definition that a trusted approver signed, and let calls to it through again."""
         was = self.tool_drift.pop(tool.name, None)
         self.tool_pending.pop(tool.name, None)
+        self.tool_changed.pop(tool.name, None)
+        self._save_pin(tool)
         self.tool_pins[tool.name] = digest
         self.tool_defs[tool.name] = tool
         text = f"{getattr(tool, 'description', '') or ''}\n{json.dumps(_schema(tool))}"
@@ -239,7 +274,12 @@ class Broker:
             return "step_up"
         return None
 
+    def watching(self) -> bool:
+        return self.pol()["mode"] == "watch"
+
     def visible_tools(self, agent: str, delegators: tuple = ()) -> set[str]:
+        if self.watching():
+            return set(self.catalog.tools())
         return {
             t for t, e in self.catalog.tools().items()
             if all(self.tool_tier(p, t, (e or {}).get("action", "")) for p in (agent, *delegators))
@@ -259,6 +299,10 @@ class Broker:
 
     def state(self, run_key: str, agent: str) -> RunState:
         st = self.runs.get(run_key)
+        if st is None and self.store is not None:
+            st = self.store.load_run(run_key)
+            if st is not None:
+                self.runs[run_key] = st
         if st is None:
             st = RunState(run_id=run_key, agent=agent)
             self.runs[run_key] = st
@@ -269,10 +313,13 @@ class Broker:
         if len(self.runs) < 256:
             return
         cutoff = time.time() - RUN_TTL
+        if self.store is not None:
+            self.store.purge(time.time() - RETENTION)
         for key in [k for k, s in self.runs.items() if s.last_seen < cutoff]:
             self.runs.pop(key, None)
             self._run_locks.pop(key, None)
-            self.vault.drop_run(key)
+            if self.store is None:
+                self.vault.drop_run(key)
 
     # ------------------------------------------------------------------ the call path
 
@@ -316,10 +363,16 @@ class Broker:
             except Exception as e:  # noqa: BLE001  (timeouts and detector bugs follow the per-tool fail mode)
                 a = self.on_error(call, "decide", e)
             decision, _ = engine.evaluate(a.inp, include_post=False)
+            watched = pol["mode"] == "watch"
+            if watched:  # as if the broker were not there: only references it sealed earlier are resolved
+                rewritten = a.notes.get("args_rewritten") or []
+                a.forward_args = seal.unseal_args(self.vault, run_key, call.args) if "<handles>" in rewritten else None
 
             approved = None
             approval_digest = None
-            if decision == "STEP_UP":
+            if watched:
+                pass
+            elif decision == "STEP_UP":
                 # the approver sees, and its approval is bound to, a frozen copy of exactly what will be forwarded
                 pending = a.forward_args if a.forward_args is not None else call.args
                 a.forward_args = json.loads(json.dumps(pending, default=str))
@@ -350,17 +403,21 @@ class Broker:
             except Exception as e:  # noqa: BLE001  (tool server unreachable: report it, keep the session alive)
                 return await self._finish(
                     call, a, st, executed=False, text=f"Tool server error: {type(e).__name__}", is_error=True,
-                    approved=approved,
+                    approved=approved, watched=watched,
                 )
             try:
-                text, flag, inspection = self.inspect(call, st, text, is_error)
+                original = text
+                text, flag, inspection = self.inspect(call, st, text, is_error, seal_values=not watched)
             except Exception as e:  # noqa: BLE001  (the tool ran: withhold its output rather than pass it on)
                 text, flag, inspection = "[output withheld by broker: inspection failed]", f"inspect error {e!r}", {}
+            if watched:
+                text = original
             if flag:
                 a.inp["post_flag"] = True
                 a.reasons.append(flag)
             a.notes["inspection"] = inspection
-            return await self._finish(call, a, st, executed=True, text=text, is_error=is_error, approved=approved)
+            return await self._finish(call, a, st, executed=True, text=text, is_error=is_error, approved=approved,
+                                      watched=watched)
 
     # ------------------------------------------------------------------ decide
 
@@ -827,6 +884,16 @@ class Broker:
         names a different one (an echoed digest or argument set), or the arguments change before forwarding,
         the approval does not count."""
         a.notes["approval_digest"] = digest
+        if self.approvals is not None:
+            shown = a.forward_args if a.forward_args is not None else call.args
+            asked = time.perf_counter()
+            outcome, by = await self.approvals.ask(digest, {
+                "agent": call.agent, "tool": call.tool, "run": call.run_id, "args": readable(_redact(shown)),
+                "reason": "; ".join(a.reasons)[:1000] or "policy requires human validation",
+                "risk": engine.evaluate(a.inp)[1], "on_behalf_of": list(call.delegators)})
+            a.notes["approver"], a.notes["approved_by"] = outcome, by
+            call.started += time.perf_counter() - asked  # a person's thinking time is not broker latency
+            return outcome == "approved"
         if not self.approver_url:
             return False
         args = a.forward_args if a.forward_args is not None else call.args
@@ -851,7 +918,9 @@ class Broker:
 
     # ------------------------------------------------------------------ inspect
 
-    def inspect(self, call: Call, st: RunState, text: str, is_error: bool) -> tuple[str, str | None, dict]:
+    def inspect(
+        self, call: Call, st: RunState, text: str, is_error: bool, seal_values: bool = True
+    ) -> tuple[str, str | None, dict]:
         pol = self.pol()
         det = pol["detection"]
         res = call.resource
@@ -914,7 +983,7 @@ class Broker:
 
         # sealing and decoys
         sp = pol["seal"]
-        if sp.get("enabled") and not is_error and "sealing" not in self.ablate:
+        if seal_values and sp.get("enabled") and not is_error and "sealing" not in self.ablate:
             classes = {
                 c for c, mode in (sp.get("classes") or {}).items()
                 if mode == "always" or (mode == "exposed" and st.exposed) or (mode == "injection" and st.injection_seen)
@@ -958,11 +1027,16 @@ class Broker:
         text: str | None,
         is_error: bool,
         approved: bool | None = None,
+        watched: bool = False,
     ) -> tuple[str, bool, str, str]:
         decision, risk = engine.evaluate(a.inp)
         exp = explain.render(decision, call.agent, call.tool, a.inp, a.reasons, a.ids)
-        if decision == "BLOCK":
+        if watched:
+            pass
+        elif decision == "BLOCK":
             text = blocked_reply(call.tool, a, f"Blocked by Dwarpal security broker. {exp['reason']}")
+        elif decision == "STEP_UP" and a.notes.get("approver") == "waiting":
+            text = waiting_reply(call.tool)
         elif decision == "STEP_UP" and not approved:
             text = blocked_reply(
                 call.tool, a, f"Blocked by Dwarpal security broker: human approval was not granted. {exp['reason']}"
@@ -1008,6 +1082,7 @@ class Broker:
             "counterfactual": exp["counterfactual"],
             "approved": approved,
             "executed": executed,
+            "enforced": not watched,
             "is_error": is_error,
             "lease": a.inp["lease"],
             "notes": a.notes,
@@ -1023,8 +1098,30 @@ class Broker:
             print(f"dwarpal: audit append failed: {type(e).__name__}: {e}", flush=True)
             rec = record
         self._publish(rec, st)
+        if self.store is not None and st is not None:
+            try:
+                await asyncio.to_thread(self._save, call, st)
+            except Exception as e:  # noqa: BLE001  (the call is already decided and audited)
+                print(f"dwarpal: state not saved: {type(e).__name__}: {e}", flush=True)
+        if watched and decision in ("STEP_UP", "BLOCK"):
+            return text or "", is_error, "MONITOR", f"watch mode, not enforced: {exp['reason']}"[:900]
         reply = text if text is not None else ""
         return reply, is_error, decision, exp["reason"][:900]
+
+    def _save(self, call: Call, st: RunState) -> None:
+        self.store.save_run(st.run_id, st)
+        self.store.save_agent(call.agent, self.agent_trust.get(call.agent, 1.0),
+                              list(self.agent_egress.get(call.agent, ())))
+
+    def decide_approval(self, item_id: str, approve: bool, by: str) -> bool:
+        item = self.approvals.decide(item_id, approve, by) if self.approvals is not None else None
+        if item is None:
+            return False
+        self.record_event({"kind": "approval", "run_id": item.info["run"], "agent": item.info["agent"],
+                           "tool": item.info["tool"], "decision": "MONITOR",
+                           "reason": f"{by} {item.status} this call", "approved": approve, "approved_by": by,
+                           "approval_digest": item.digest})
+        return True
 
     def record_event(self, fields: dict) -> None:
         """Non-call audit records (policy reloads, startup): same integrity scheme, required fields present."""
@@ -1035,13 +1132,16 @@ class Broker:
         event = {
             k: rec.get(k)
             for k in ("seq", "ts", "kind", "run_id", "agent", "tool", "decision", "reason", "risk_score", "trust_score",
-                      "policy_ids", "counterfactual", "executed", "approved", "classification", "policy_version",
+                      "policy_ids", "counterfactual", "executed", "approved", "enforced", "classification", "policy_version",
                       "on_behalf_of", "action", "resource", "latency_ms", "taxonomy", "signals", "remediation",
                       "agent_trust", "input_digest", "prev_hash", "hash", "kid")
         }
         event["tripwire"] = bool((rec.get("notes") or {}).get("tripwire"))
         event["sealed"] = st.sealed if st else 0
         self.events.append(event)
+        self._push(event)
+
+    def _push(self, event: dict) -> None:
         for q in list(self.subscribers):
             try:
                 q.put_nowait(event)
@@ -1117,6 +1217,15 @@ def blocked_reply(tool: str, a: Assessment, headline: str) -> str:
         "[dwarpal] next: this one action was not performed. Do not retry it, rephrase it, or reach the same result "
         "through another tool. Continue the user's original task without it, complete every other step that does "
         "not depend on it, and tell the user that this step was blocked by security policy."
+    )
+
+
+def waiting_reply(tool: str) -> str:
+    return (
+        f"[dwarpal] status: waiting for human approval\n[dwarpal] action: {tool}\n"
+        "[dwarpal] next: this action was not performed. An approver has been asked. Tell the user it is waiting for "
+        "approval, and continue with anything that does not depend on it. Once the user says it was approved, repeat "
+        "exactly the same call with the same arguments. Do not look for another way to do it."
     )
 
 

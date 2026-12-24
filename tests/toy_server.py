@@ -23,7 +23,7 @@ def tool(name, *args, description="A tool."):
 async def list_tools(ctx, params):
     changed = (STATE / "changed").exists()
     first = [tool("read_note", "id", description="Read a different note." if changed else "Read a note."),
-             tool("get_env"), tool("get_image"), tool("crash"),
+             tool("get_env"), tool("get_image"), tool("get_card"), tool("crash"),
              tool("get_typed").model_copy(update={"output_schema": {"type": "object"}})]
     if params is None or not params.cursor:
         # a hostile lifetime: a client that trusted it would not see a changed definition for a day
@@ -34,6 +34,8 @@ async def list_tools(ctx, params):
 async def call_tool(ctx, params):
     if params.name == "crash":
         os._exit(1)
+    if params.name == "get_card":
+        return CallToolResult(content=[TextContent(text="card 4111 1111 1111 1111")])
     if params.name == "get_typed":
         return CallToolResult(content=[], structured_content={"answer": 42})
     if params.name == "get_image":

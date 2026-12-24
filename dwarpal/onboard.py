@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import re
-import secrets
 import shlex
 import shutil
 from pathlib import Path
 
 import yaml
 
+from . import access
 from .upstreams import SEP, Router, ServersError, load_servers
 
 READ = {"get", "list", "read", "search", "find", "describe", "show", "view", "query", "count", "lookup", "stat",
@@ -28,7 +28,6 @@ EGRESS = {"send", "post", "publish", "fetch", "email", "mail", "message", "reply
           "push", "notify", "invite", "tweet", "webhook", "request", "browse", "navigate", "download", "forward"}
 URL_ARGS = {"url", "uri", "endpoint", "href", "webhook"}
 EMAIL_ARGS = {"to", "cc", "bcc", "recipient", "recipients", "email"}
-AGENT = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
 
 
 def words(name: str) -> set[str]:
@@ -55,7 +54,9 @@ def classify(tool) -> tuple[str, dict]:
     return "write", {"high_risk": True} if notes is not None and notes.destructive_hint else {}
 
 
-def build_config(by_server: dict[str, list], agent: str, token: str, domains: list[str]) -> dict[str, dict]:
+def build_config(
+    by_server: dict[str, list], agent: str, credential: dict, domains: list[str], mode: str = "enforce"
+) -> dict[str, dict]:
     tools, resources, egress, semantics = {}, {}, {}, {}
     allow, step_up = [], []
     for server, listed in by_server.items():
@@ -74,8 +75,9 @@ def build_config(by_server: dict[str, list], agent: str, token: str, domains: li
     return {
         "tools": tools,
         "resources": {"resources": resources, "egress": egress},
-        "agents": {agent: {"name": agent, "dev_token": token}},
+        "agents": {agent: {"name": agent, **credential}},
         "policy": {
+            "mode": mode,
             "defaults": {"corporate_domains": domains},
             "seal": {
                 "classes": {"card": "always", "secret": "always", "gov_id": "always", "iban": "exposed"},
@@ -92,8 +94,8 @@ HEADERS = {
                           "action: read | write | egress (data can leave)",
     "catalog/resources.yaml": "How sensitive each server's data is: Public | Internal | Confidential | Restricted.\n"
                               "Raising a class here needs a matching max_class for the agent in policy.yaml.",
-    "catalog/agents.yaml": "One entry per agent. dev_token is a secret: anyone holding it is that agent.",
-    "policy.yaml": "allow: runs straight away. step_up: needs a human approval; with no approver configured, denied.\n"
+    "policy.yaml": "mode: enforce, or watch to record what would be stopped without stopping it.\n"
+                   "allow: runs straight away. step_up: waits for a human to approve it in the dashboard.\n"
                    "Move a tool from step_up to allow once you trust it. Reloaded when saved. Reference: docs/policy.md",
 }
 
@@ -115,15 +117,18 @@ async def discover(specs: list, timeout: float) -> tuple[dict[str, list], dict[s
         await router.stop()
 
 
-def init(directory: str, source: str, agent: str, domains: list[str], timeout: float = 60.0) -> int:
+def init(
+    directory: str, source: str, agent: str, domains: list[str], timeout: float = 60.0, approver: str = "admin",
+    watch: bool = False, days: int = 90,
+) -> int:
     import sys
 
     home = Path(directory)
     if home.exists() and (not home.is_dir() or any(home.iterdir())):
         print(f"INIT FAILED: {home} already exists and is not empty", file=sys.stderr)
         return 2
-    if not AGENT.match(agent):
-        print("INIT FAILED: --agent: use lower-case letters, digits, '-' and '_'", file=sys.stderr)
+    if not (access.NAME.match(agent) and access.NAME.match(approver)):
+        print("INIT FAILED: names use lower-case letters, digits, '-' and '_'", file=sys.stderr)
         return 2
     try:
         specs = load_servers(source)
@@ -136,14 +141,16 @@ def init(directory: str, source: str, agent: str, domains: list[str], timeout: f
             print(f"INIT FAILED: server '{name}': {why}", file=sys.stderr)
         return 2
 
-    token = secrets.token_urlsafe(32)
-    config = build_config(by_server, agent, token, domains)
+    token, credential = access.new_entry(days)
+    config = build_config(by_server, agent, credential, domains, "watch" if watch else "enforce")
     home.mkdir(parents=True, exist_ok=True)
     home.chmod(0o700)
     (home / "servers.yaml").touch(mode=0o600)
     shutil.copyfile(source, home / "servers.yaml")
-    for name in ("tools", "resources", "agents"):
+    for name in ("tools", "resources"):
         _write(home / "catalog" / f"{name}.yaml", config[name])
+    access.save(home / "catalog" / "agents.yaml", config["agents"])
+    approver_token = access.add(home / "approvers.yaml", approver, days)
     _write(home / "policy.yaml", config["policy"])
     (home / ".gitignore").write_text("*\n", encoding="utf-8")  # it holds credentials: never commit it
 
@@ -157,6 +164,13 @@ def init(directory: str, source: str, agent: str, domains: list[str], timeout: f
     print(f"\nWrote {home}. Review catalog/tools.yaml and policy.yaml, then run:\n"
           f"  dwarpal serve --home {shlex.quote(str(home))}\n\n"
           f"Point the agent's MCP client at http://127.0.0.1:8200/mcp with these headers:\n"
-          f"  Authorization: Bearer <dev_token from {home / 'catalog' / 'agents.yaml'}>\n"
-          f"  X-Sentinel-Agent: {agent}")
+          f"  Authorization: Bearer {token}\n"
+          f"  X-Sentinel-Agent: {agent}\n\n"
+          f"Sign in at http://127.0.0.1:8200/dashboard to approve calls, as '{approver}' with this token:\n"
+          f"  {approver_token}\n"
+          f"Never give the approver token to an agent: it could then approve itself.\n\n"
+          f"Save both now, they are not stored and cannot be shown again."
+          + (f" They expire in {days} days." if days else ""))
+    if watch:
+        print("WATCH MODE: nothing is blocked until policy.yaml says mode: enforce.")
     return 0

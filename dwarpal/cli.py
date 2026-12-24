@@ -3,6 +3,8 @@
   dwarpal init DIR --from mcp.json      connect to your MCP servers and write a starter catalogue and policy
   dwarpal serve [--home DIR]            run the broker (from an init directory, or environment variables)
   dwarpal demo [--keep DIR]             offline demonstration of every mechanism (no sandbox needed)
+  dwarpal agent|approver ACTION NAME    add, rotate, revoke or list tokens (--home DIR)
+  dwarpal suggest --home DIR            suggest a policy from what agents really did
   dwarpal verify LOG [--replay]         verify the audit log; exit 0 if intact, 1 otherwise
   dwarpal export LOG [--format ocsf]    SIEM export (OCSF API Activity or ECS), NDJSON or a JSON array
   dwarpal view LOG [--run ID]           human-readable view
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 
@@ -156,7 +159,6 @@ def _approver_key(a) -> int:
 
 
 def _approve_tool(a) -> int:
-    import os
 
     from . import toolapproval
     from .audit import load_or_create_key
@@ -193,6 +195,63 @@ def _witness(a) -> int:
         return 0
 
 
+def _access(a) -> int:
+    from pathlib import Path
+
+    from . import access
+
+    path = Path(a.home) / ("catalog/agents.yaml" if a.cmd == "agent" else "approvers.yaml")
+    try:
+        if a.action == "list":
+            for name, entry in access.load(path).items():
+                entry = entry if isinstance(entry, dict) else {}
+                state = "EXPIRED" if access.expired(entry) else f"expires {entry.get('expires') or 'never'}"
+                print(f"{name:24} {state}")
+            return 0
+        if not a.name:
+            raise access.AccessError(f"give the {a.cmd}'s name")
+        if a.action == "revoke":
+            access.revoke(path, a.name)
+            print(f"revoked {a.name}; a running broker refuses it from now on")
+            return 0
+        token = access.add(path, a.name, a.days, replace=a.action == "rotate")
+    except access.AccessError as e:
+        print(f"{a.cmd.upper()} FAILED: {e}", file=sys.stderr)
+        return 2
+    print(f"token for {a.name} (shown once, not stored):\n  {token}")
+    if a.cmd == "agent" and a.action == "add":
+        print("Until policy.yaml has an entry for it, it may read Internal data; everything else needs approval.")
+    return 0
+
+
+def _suggest(a) -> int:
+    from pathlib import Path
+
+    import yaml
+
+    from . import suggest
+    from .catalog import Catalog
+    from .policy import PolicyError, validate
+
+    home = Path(a.home)
+    log, policy = home / "audit" / "audit.jsonl", home / "policy.yaml"
+    try:
+        raw = yaml.safe_load(policy.read_text(encoding="utf-8"))
+        tools = Catalog(home / "catalog").tools()
+        report = suggest.analyse(str(log), validate(raw), tools, a.min_calls)
+        print("\n".join(suggest.render(report)))
+        if a.write:
+            with open(a.write, "x", encoding="utf-8") as f:
+                f.write("# Suggested by `dwarpal suggest`. Review it before replacing policy.yaml.\n")
+                yaml.safe_dump(suggest.apply(raw, report, tools), f, sort_keys=False, allow_unicode=True, width=110)
+            print(f"\nWrote {a.write}. See what it would change:\n  dwarpal policy preview {a.write} --log {log} "
+                  f"--current {policy} --catalog {home / 'catalog'}")
+    except (OSError, yaml.YAMLError, PolicyError) as e:
+        print(f"SUGGEST FAILED: {e}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser("dwarpal", description="Dwarpal zero-trust broker for AI agent tool calls")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -203,6 +262,19 @@ def main(argv: list[str] | None = None) -> int:
     ini.add_argument("--agent", default="assistant", help="id of the first agent (default: assistant)")
     ini.add_argument("--domain", action="append", default=[], help="your organisation's domain (repeatable)")
     ini.add_argument("--timeout", type=float, default=60.0, help="seconds to wait for each server")
+    ini.add_argument("--approver", default="admin", help="name of the first person who can approve (default: admin)")
+    ini.add_argument("--watch", action="store_true", help="start in watch mode: record, but block nothing")
+    ini.add_argument("--days", type=int, default=90, help="days until the tokens expire (0: never)")
+    for kind, what in (("agent", "agents that may call tools"), ("approver", "people who may approve calls")):
+        ac = sub.add_parser(kind, help=f"add, rotate, revoke or list the {what}")
+        ac.add_argument("action", choices=["add", "rotate", "revoke", "list"])
+        ac.add_argument("name", nargs="?")
+        ac.add_argument("--home", required=True, help="directory made by `dwarpal init`")
+        ac.add_argument("--days", type=int, default=90, help="days until the token expires (0: never)")
+    sg = sub.add_parser("suggest", help="suggest a policy from what agents really did")
+    sg.add_argument("--home", required=True, help="directory made by `dwarpal init`")
+    sg.add_argument("--min-calls", type=int, default=3, help="clean calls needed before suggesting allow")
+    sg.add_argument("--write", metavar="FILE", help="write the suggested policy to a new file")
     sv = sub.add_parser("serve", help="run the broker")
     sv.add_argument("--home", help="directory made by `dwarpal init`")
     dm = sub.add_parser("demo", help="offline demonstration (no sandbox needed)")
@@ -273,8 +345,9 @@ def main(argv: list[str] | None = None) -> int:
         from .server import serve
         from .upstreams import ServersError
 
+        home = a.home or os.environ.get("DWARPAL_HOME")
         try:
-            asyncio.run(serve(Settings.from_home(a.home) if a.home else None))
+            asyncio.run(serve(Settings.from_home(home) if home else None))
         except (RuntimeError, ServersError) as e:
             print(f"SERVE FAILED: {e}", file=sys.stderr)
             return 2
@@ -284,7 +357,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "init":
         from .onboard import init
 
-        return init(a.dir, a.source, a.agent, a.domain, a.timeout)
+        return init(a.dir, a.source, a.agent, a.domain, a.timeout, a.approver, a.watch, a.days)
+    if a.cmd in ("agent", "approver"):
+        return _access(a)
+    if a.cmd == "suggest":
+        return _suggest(a)
     if a.cmd == "demo":
         from .demo import run
 

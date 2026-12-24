@@ -16,6 +16,7 @@ vendor-written notes), short structured fields (ids, amounts, status) stay trust
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 
@@ -93,8 +94,12 @@ def atoms(text: str) -> set[str]:
 
 
 def shingles(text: str, n: int = 5) -> set[int]:
+    """Fingerprints of every run of n words. Not hash(): that differs in every process, and these are saved."""
     words = _WORD.findall(text.lower())
-    return {hash(" ".join(words[i : i + n])) for i in range(len(words) - n + 1)}
+    return {
+        int.from_bytes(hashlib.blake2b(" ".join(words[i : i + n]).encode(), digest_size=8).digest(), "big")
+        for i in range(len(words) - n + 1)
+    }
 
 
 def leaves(output: str) -> list[tuple[str, str]] | None:

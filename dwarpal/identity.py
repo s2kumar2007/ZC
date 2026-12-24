@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 from dataclasses import dataclass
 
+from . import access
 from .catalog import Catalog
 
 
@@ -33,12 +34,16 @@ def verify(catalog: Catalog, authorization: str | None, claimed: str | None) -> 
     claimed = (claimed or "").strip()
     if not token:
         return Identity(None, claimed, "missing credential")
-    match = None
+    match, expired = None, False
     for agent_id, info in catalog.agents().items():
         expected = str((info or {}).get("dev_token", ""))
         # compare_digest on every entry, keep going after a match
         if expected and hmac.compare_digest(token.encode(), expected.encode()) and match is None:
             match = str(agent_id)
+        if access.matches(info, token) and match is None:
+            match, expired = str(agent_id), access.expired(info)
+    if expired:
+        return Identity(None, claimed, f"the token of '{match}' has expired")
     if match is None:
         return Identity(None, claimed, "credential not recognised")
     if not claimed:

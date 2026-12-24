@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import re
 import socket
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from mcp.types import Tool, ToolAnnotations
 
 from dwarpal import cli, server
 from dwarpal.config import Settings
+from dwarpal.dashboard import routes as dashboard_routes
 from dwarpal.onboard import classify
 from dwarpal.upstreams import Router, ServersError, load_servers, parse_servers
 
@@ -36,29 +38,38 @@ def servers_file(tmp_path):
 
 
 @pytest.fixture
-def home(tmp_path, servers_file):
+def home(tmp_path, servers_file, capsys):
     assert cli.main(["init", str(tmp_path / "home"), "--from", str(servers_file)]) == 0
+    out = capsys.readouterr().out
+    agent = re.search(r"Bearer (\S+)", out).group(1)
+    approver = re.search(r"with this token:\n  (\S+)", out).group(1)
+    (tmp_path / "tokens.json").write_text(json.dumps({"agent": agent, "approver": approver}))
     return tmp_path / "home"
 
 
+def tokens(home):
+    return json.loads((home.parent / "tokens.json").read_text())
+
+
 @contextlib.asynccontextmanager
-async def running(home):
+async def running(home, wait=0.2):
     """The real broker on a real port; yields (broker, connect) where connect() opens an agent's MCP session."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     settings = Settings.from_home(home)
-    settings.port, settings.tool_recheck = port, 0
+    settings.port, settings.tool_recheck, settings.approval_wait = port, 0, wait
     mcp_server, broker, _ = server.build(settings)
-    web = uvicorn.Server(uvicorn.Config(mcp_server.streamable_http_app(), port=port, log_level="error"))
+    web = uvicorn.Server(uvicorn.Config(
+        server.make_app(mcp_server, settings, dashboard_routes(broker, settings)), port=port, log_level="error"))
     task = asyncio.create_task(web.serve())
     while not web.started:
         assert not task.done(), "the broker did not start"
         await asyncio.sleep(0.05)
-    token = yaml.safe_load((home / "catalog" / "agents.yaml").read_text())["assistant"]["dev_token"]
 
-    def connect(token=token, mode="auto"):
-        http = create_mcp_http_client(headers={"Authorization": f"Bearer {token}", "X-Sentinel-Agent": "assistant"})
+    def connect(token=None, mode="auto", agent="assistant", run=""):
+        http = create_mcp_http_client(headers={"Authorization": f"Bearer {token or tokens(home)['agent']}",
+                                               "X-Sentinel-Agent": agent, **({"X-Sentinel-Run": run} if run else {})})
         return Client(streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=http), mode=mode)
 
     connect.url = f"http://127.0.0.1:{port}/mcp"
@@ -231,13 +242,13 @@ def test_classification_is_conservative(name, args, notes, action):
     assert classify(Tool(name=f"srv__{name}", input_schema=schema, annotations=notes))[0] == action
 
 
-def test_init_protects_credentials_and_never_overwrites(home, servers_file, capsys):
+def test_init_protects_credentials_and_never_overwrites(home, servers_file):
     assert (home / "servers.yaml").stat().st_mode & 0o077 == 0
     assert (home / "catalog" / "agents.yaml").stat().st_mode & 0o077 == 0
-    token = yaml.safe_load((home / "catalog" / "agents.yaml").read_text())["assistant"]["dev_token"]
+    assert (home / "approvers.yaml").stat().st_mode & 0o077 == 0
+    for path in home.rglob("*"):  # the tokens are shown once and never stored
+        assert path.is_dir() or not any(t in path.read_text() for t in tokens(home).values())
     assert cli.main(["init", str(home), "--from", str(servers_file)]) == 2
-    out = capsys.readouterr().out
-    assert token not in out
     assert cli.main(["policy", "check", str(home / "policy.yaml")]) == 0
 
 
@@ -248,7 +259,7 @@ def test_http_servers_and_the_single_server_mode_still_connect(home, monkeypatch
             async with connect() as probe:
                 await probe.list_tools()
             url = connect.url
-            token = yaml.safe_load((home / "catalog" / "agents.yaml").read_text())["assistant"]["dev_token"]
+            token = tokens(home)["agent"]
             monkeypatch.setenv("UP_TOKEN", token)
             router = Router(parse_servers({"mcpServers": {"up": {"url": url, "headers": {
                 "Authorization": "Bearer ${UP_TOKEN}", "X-Sentinel-Agent": "assistant"}}}}))

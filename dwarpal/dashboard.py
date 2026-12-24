@@ -2,8 +2,11 @@
 
 Live decision feed over server-sent events, per-agent trust gauges, a tripwire alert banner, sealed-value and
 decision counters, the policy version and an on-demand audit verification (hash chain, signatures, signed head
-and decision replay). Read-only except for "verify" and "reload policy". Set DWARPAL_DASHBOARD_TOKEN to require
-?token=<value> on every dashboard request.
+and decision replay).
+
+In a `dwarpal init` home, people sign in with a personal approver token and can approve or deny waiting calls and
+changed tools. Otherwise it is read-only except for "verify" and "reload policy", and DWARPAL_DASHBOARD_TOKEN
+requires ?token=<value> on every dashboard request.
 """
 
 from __future__ import annotations
@@ -12,27 +15,119 @@ import asyncio
 import hmac
 import json
 import os
+import secrets
 import shutil
 import tempfile
+import time
+from urllib.parse import parse_qs
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from starlette.routing import Route
 
+from . import access
 from .audit import read_pubkeys, verify
+from .broker import tool_digest
+
+COOKIE = "dwarpal_session"
+SESSION_SECONDS = 12 * 3600
+SAFE_HEADERS = {"X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
 
 
 def routes(broker, settings) -> list[Route]:
     token = os.environ.get("DWARPAL_DASHBOARD_TOKEN", "")
 
+    approvers = getattr(settings, "approvers_file", "")
+    sessions: dict[str, tuple[str, str, float]] = {}  # session id -> (approver, token digest, end)
+
+    def approver(request: Request) -> str | None:
+        """Who is signed in. Checked against the file every time: revoking someone ends their session at once."""
+        name, token_digest, end = sessions.get(request.cookies.get(COOKIE, ""), ("", "", 0.0))
+        if not name or time.time() > end:
+            return None
+        try:
+            entry = access.load(approvers).get(name)
+        except access.AccessError:
+            return None
+        ok = isinstance(entry, dict) and entry.get("token_sha256") == token_digest and not access.expired(entry)
+        return name if ok else None
+
+    def acting(request: Request) -> str | None:
+        """The approver behind a state-changing request. The header cannot be set by another site's form."""
+        return approver(request) if approvers and request.headers.get("x-dwarpal-ui") == "1" else None
+
+    async def login(request: Request):
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > 4096:
+                return PlainTextResponse("too large", status_code=413)
+        given = parse_qs(body.decode("utf-8", "replace")).get("token", [""])[0].strip()
+        try:
+            name = access.who(approvers, given) if given else None
+        except access.AccessError:
+            name = None
+        if name is None:
+            return HTMLResponse(LOGIN.replace("<!--error-->", '<p class="err" role="alert">That token is not valid. '
+                                              'It may have expired or been revoked.</p>'), 401, SAFE_HEADERS)
+        now = time.time()
+        for sid in [s for s, v in sessions.items() if v[2] < now]:
+            del sessions[sid]
+        sid = secrets.token_urlsafe(32)
+        sessions[sid] = (name, access.digest(given), now + SESSION_SECONDS)
+        reply = RedirectResponse("/dashboard", 303, SAFE_HEADERS)
+        reply.set_cookie(COOKIE, sid, max_age=SESSION_SECONDS, path="/dashboard", httponly=True, samesite="strict",
+                         secure=settings.public_url.startswith("https://"))
+        return reply
+
+    async def logout(request: Request):
+        if acting(request):
+            sessions.pop(request.cookies.get(COOKIE, ""), None)
+        return JSONResponse({"ok": True})
+
+    async def decide(request: Request):
+        name = acting(request)
+        if name is None:
+            return deny()
+        try:
+            body = await request.json()
+            item, approve = body["id"], body["approve"]
+        except (ValueError, KeyError, TypeError):
+            return JSONResponse({"ok": False}, 400)
+        if not isinstance(item, str) or not isinstance(approve, bool):
+            return JSONResponse({"ok": False}, 400)
+        return JSONResponse({"ok": broker.decide_approval(item, approve, name)})
+
+    async def accept_tool(request: Request):
+        name = acting(request)
+        if name is None:
+            return deny()
+        try:
+            body = await request.json()
+            ok = broker.accept_tool(str(body["tool"]), str(body["digest"]), name)
+        except (ValueError, KeyError, TypeError):
+            return JSONResponse({"ok": False}, 400)
+        return JSONResponse({"ok": ok})
+
+    def changed_tools() -> list[dict]:
+        def shown(tool) -> str:
+            return json.dumps({"description": tool.description, "input_schema": tool.input_schema}, indent=2) if tool else ""
+
+        return [{"tool": n, "why": broker.tool_drift.get(n, ""), "digest": tool_digest(t),
+                 "old": shown(broker.tool_defs.get(n)), "new": shown(t)} for n, t in broker.tool_changed.items()]
+
     def allowed(request: Request) -> bool:
+        if approvers:
+            return approver(request) is not None
         return not token or hmac.compare_digest(request.query_params.get("token", ""), token)
 
     def deny() -> PlainTextResponse:
         return PlainTextResponse("dashboard token required", status_code=401)
 
     async def page(request: Request):
-        return HTMLResponse(PAGE) if allowed(request) else deny()
+        if allowed(request):
+            return HTMLResponse(PAGE, headers=SAFE_HEADERS)
+        return HTMLResponse(LOGIN, headers=SAFE_HEADERS) if approvers else deny()
 
     async def state(request: Request):
         if not allowed(request):
@@ -41,6 +136,10 @@ def routes(broker, settings) -> list[Route]:
         return JSONResponse(
             {
                 "stats": broker.stats,
+                "mode": broker.pol()["mode"],
+                "user": approver(request) if approvers else None,
+                "approvals": broker.approvals.pending() if broker.approvals is not None else [],
+                "changed_tools": changed_tools() if approvers else [],
                 "trust": broker.agent_trust,
                 "agents": sorted(set(broker.catalog.agents()) | set(broker.agent_trust)),
                 "policy": {"version": broker.policy.version, "reloads": broker.policy.reloads,
@@ -112,7 +211,13 @@ def routes(broker, settings) -> list[Route]:
         changed = await asyncio.to_thread(broker.policy.reload, True)
         return JSONResponse({"reloaded": changed, "version": broker.policy.version, "error": broker.policy.last_error})
 
-    return [
+    signed_in = [
+        Route("/dashboard/login", login, methods=["POST"]),
+        Route("/dashboard/api/logout", logout, methods=["POST"]),
+        Route("/dashboard/api/approvals", decide, methods=["POST"]),
+        Route("/dashboard/api/tools", accept_tool, methods=["POST"]),
+    ] if approvers else []
+    return signed_in + [
         Route("/dashboard", page),
         Route("/dashboard/api/state", state),
         Route("/dashboard/api/events", events),
@@ -120,6 +225,23 @@ def routes(broker, settings) -> list[Route]:
         Route("/dashboard/api/policy", policy_text),
         Route("/dashboard/api/policy/reload", reload_policy, methods=["POST"]),
     ]
+
+
+LOGIN = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sign in · Dwarpal</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+:root{color-scheme:light dark;--bg:light-dark(#f5f6f8,#0b0f17);--card:light-dark(#fff,#111723);--line:light-dark(#d5d9e0,#2a3546);
+  --text:light-dark(#0e1726,#e7ecf4);--muted:light-dark(#667085,#8b97a9);--brand:#1f4fd8;--err:light-dark(#b42318,#ff8a80)}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--text);
+  font:15px/1.5 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+form{width:100%;max-width:380px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px}
+h1{font-size:20px;margin:0 0 4px}p{margin:0 0 18px;color:var(--muted)}label{display:block;font-weight:500;margin-bottom:6px}
+input,button{width:100%;font:inherit;padding:11px 12px;border-radius:10px}input{border:1px solid var(--line);background:var(--bg);color:inherit}
+button{margin-top:14px;border:0;background:var(--brand);color:#fff;font-weight:600;cursor:pointer}.err{color:var(--err);margin:0 0 14px}
+input:focus-visible,button:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+</style></head><body><form method="post" action="/dashboard/login"><h1>Dwarpal</h1><p>Sign in with your approver token.</p><!--error-->
+<label for="t">Approver token</label><input id="t" name="token" type="password" autocomplete="current-password" required autofocus>
+<button>Sign in</button></form></body></html>"""
 
 
 PAGE = r"""<!DOCTYPE html>
@@ -193,6 +315,17 @@ nav{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--surface)
 #banner{display:none;background:var(--block-bg);border-bottom:1px solid color-mix(in srgb,var(--block) 25%,transparent);color:var(--block)}
 #banner .nav-in{height:auto;padding:11px 28px;font-size:13.5px}
 #banner .x{margin-left:auto;background:none;border:0;font-size:18px;line-height:1}
+
+#watch{display:none;background:var(--mon-bg);color:var(--mon);border-bottom:1px solid color-mix(in srgb,var(--mon) 25%,transparent)}
+#watch .nav-in{height:auto;padding:11px 28px;font-size:13.5px;display:block}
+#todo{margin-bottom:22px}#todo:empty{display:none}
+.ask{background:var(--surface);border:1px solid color-mix(in srgb,var(--step) 45%,var(--line));border-radius:var(--r);box-shadow:var(--shadow);padding:18px 20px;margin-bottom:12px}
+.ask h3{margin:0 0 4px;font-size:15px;font-weight:600;overflow-wrap:anywhere}.ask p{margin:0 0 10px;color:var(--text-2);overflow-wrap:anywhere}
+.ask pre{margin:0 0 14px;padding:12px;max-height:280px;overflow:auto;background:var(--surface-2);border:1px solid var(--line);border-radius:10px;
+  font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.ask .acts{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.ask .btn{min-height:40px}
+.btn.yes{background:var(--allow);border-color:var(--allow);color:var(--surface)}.btn.yes:hover{background:var(--allow);filter:brightness(1.08)}
+.diff{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media (max-width:760px){.diff{grid-template-columns:1fr}}
 
 /* layout */
 main{max-width:1400px;margin:0 auto;padding:32px 28px 64px}
@@ -329,7 +462,7 @@ body.d-open #scrim{opacity:1;visibility:visible}
 #toast.on{opacity:1;transform:translate(-50%,0)}
 
 @media (max-width:1240px){.r-kpi{grid-template-columns:repeat(3,minmax(0,1fr))}.r-2,.r-main{grid-template-columns:1fr}}
-@media (max-width:680px){.r-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}.product,.divider,#chainpill,#pverpill{display:none}
+@media (max-width:680px){.nav-in{height:auto;min-height:64px;flex-wrap:wrap;padding:10px 16px;gap:8px}.nav-in .btn{white-space:nowrap}main{padding:20px 16px 48px}.r-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}.product,.divider,#chainpill,#pverpill{display:none}
   .ev{grid-template-columns:86px minmax(0,1fr)}.risk,.time{display:none}.search{display:none}}
 @media (prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}.reveal{opacity:1;transform:none}#intro{display:none}}
 </style>
@@ -349,12 +482,15 @@ body.d-open #scrim{opacity:1;visibility:visible}
   <span class="pill" id="chainpill" title="Audit chain, checked continuously"><span class="dot wait" id="chaindot"></span><span id="chaintxt">Chain not checked</span></span>
   <span class="pill" id="pverpill">Policy <span class="mono" id="pver">—</span></span>
   <button class="btn icon" id="theme" title="Switch theme" aria-label="Switch theme"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
-  <button class="btn" onclick="showPolicy()">Policy</button>
+  <button class="btn" onclick="showPolicy()">Policy</button><button class="btn" id="out" hidden onclick="signOut()">Sign out</button>
   <button class="btn primary" onclick="verifyLog(true)">Verify audit log</button>
 </div></nav>
 <div id="banner"><div class="nav-in"><span id="bannertxt"></span><button class="x" onclick="banner.style.display='none'" aria-label="Dismiss">×</button></div></div>
 
+<div id="watch" role="status"><div class="nav-in"><b>Watch mode.</b> Dwarpal is recording what it would stop, but nothing is blocked, hidden or cleaned. Set <span class="mono">mode: enforce</span> in policy.yaml to protect your agents.</div></div>
+
 <main>
+  <section id="todo" aria-live="polite" aria-label="Waiting for you"></section>
   <div class="head reveal" style="--i:0"><div><h1>Overview</h1>
     <p class="lede">Every tool call your agents make, decided, explained and signed in real time.</p></div></div>
 
@@ -496,7 +632,7 @@ function openFx(seq){const e=byseq.get(+seq);if(!e)return;selected=e.seq;
   $("fxseq").textContent="seq "+e.seq;
   $("fxbody").innerHTML=`<div class="fx-top"><div><span class="badge b-${e.decision}">${LBL[e.decision]}</span>
       <div class="who" style="margin-top:10px">${esc(e.agent)}<span class="arrow">→</span><span class="tool">${esc(e.tool)}</span>${via}</div>
-      <div class="hint" style="margin-top:4px">${new Date(e.ts).toLocaleString()} · ${e.executed?"executed":"not executed"}${e.approved===true?" · approved by a human":e.approved===false?" · approval not granted":""}</div></div>
+      <div class="hint" style="margin-top:4px">${new Date(e.ts).toLocaleString()} · ${e.executed?"executed":"not executed"}${e.enforced===false&&(e.decision==="BLOCK"||e.decision==="STEP_UP")?" · watch mode, not enforced":""}${e.approved===true?" · approved by a human":e.approved===false?" · approval not granted":""}</div></div>
     <div class="fx-risk"><b class="num" style="color:${riskTone(r)}">${r.toFixed(2)}</b><span>risk score</span></div></div>
    <div class="fx-sec"><h4>Why</h4><p>${esc(why(e))||"No risk signals; the policy permits this call."}</p></div>
    ${e.counterfactual?`<div class="fx-sec"><h4>What would change it</h4><p>${esc(e.counterfactual)}</p></div>`:""}
@@ -522,7 +658,25 @@ function closeDrawers(){for(const d of ["fx","pol"])$(d).classList.remove("on");
 /* ---------- state, stream, verify ---------- */
 function tripwire(e){$("banner").style.display="block";
   $("bannertxt").innerHTML=`<b>Tripwire fired.</b> ${esc(e.agent)} tried to send a decoy secret through ${esc(e.tool)} (run ${esc(String(e.run_id).slice(0,12))}). The run is locked down and its trust set to 0.`}
-async function refresh(){const s=await (await fetch(api("/dashboard/api/state"))).json();const st=s.stats;
+/* ---------- approvals ---------- */
+let todoKey="";
+const post=(u,b)=>fetch(u,{method:"POST",headers:{"content-type":"application/json","x-dwarpal-ui":"1"},body:JSON.stringify(b)}).then(r=>{if(r.status===401)location.reload();return r.json()});
+function renderTodo(s){const asks=s.approvals||[],tools=s.changed_tools||[],key=JSON.stringify([asks.map(a=>a.id),tools.map(t=>t.digest)]);
+  document.title=(asks.length+tools.length?`(${asks.length+tools.length}) `:"")+"Dwarpal · Security Operations";
+  if(key===todoKey)return;todoKey=key;  // redraw only on change: buttons must not move under the pointer
+  $("todo").innerHTML=asks.map(a=>`<div class="ask"><h3>${esc(a.agent)} wants to run ${esc(a.tool)}</h3>
+    <p>${esc(a.reason)} · risk ${(+a.risk).toFixed(2)} · asked ${ago(new Date(a.created*1000).toISOString())}${(a.on_behalf_of||[]).length?" · for "+esc(a.on_behalf_of.join(", ")):""}</p>
+    <pre tabindex="0" aria-label="Arguments">${esc(a.args)}</pre>
+    <div class="acts"><button class="btn yes" data-ask="${esc(a.id)}" data-ok="1">Approve once</button><button class="btn" data-ask="${esc(a.id)}">Deny</button></div></div>`).join("")
+   +tools.map(t=>`<div class="ask"><h3>${esc(t.tool)} changed and is ${s.mode==="watch"?"flagged":"blocked"}</h3><p>${esc(t.why)}. Accept it only if you expected this update.</p>
+    <div class="diff"><div><div class="hint">Before</div><pre tabindex="0">${esc(t.old)||"Not seen before"}</pre></div><div><div class="hint">Now</div><pre tabindex="0">${esc(t.new)}</pre></div></div>
+    <div class="acts"><button class="btn" data-tool="${esc(t.tool)}" data-digest="${esc(t.digest)}">Accept new version</button></div></div>`).join("")}
+$("todo").addEventListener("click",async e=>{const b=e.target.closest("button");if(!b)return;b.closest(".acts").querySelectorAll("button").forEach(x=>x.disabled=true);
+  const r=b.dataset.ask?await post("/dashboard/api/approvals",{id:b.dataset.ask,approve:!!b.dataset.ok}):await post("/dashboard/api/tools",{tool:b.dataset.tool,digest:b.dataset.digest});
+  toast(!r.ok?"Already decided, expired or changed again":b.dataset.ask?(b.dataset.ok?"Approved for one call":"Denied"):"New version accepted");todoKey="";refresh()});
+async function signOut(){await post("/dashboard/api/logout",{});location.reload()}
+async function refresh(){const res=await fetch(api("/dashboard/api/state"));if(res.status===401){location.reload();return {events:[]}}
+  const s=await res.json();const st=s.stats;$("watch").style.display=s.mode==="watch"?"block":"none";$("out").hidden=!s.user;renderTodo(s);
   count($("k-calls"),st.calls||0);for(const k of [...KEYS,"sealed","tripwires"])count($("k-"+k),st[k]||0);
   $("p-BLOCK").textContent=st.calls?Math.round((st.BLOCK||0)/st.calls*100)+"%":"0%";
   $("pver").textContent=s.policy.version+(s.policy.error?" · reload rejected":"");$("dver").textContent=s.policy.version;

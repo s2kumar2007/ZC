@@ -10,22 +10,27 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.lowlevel import Server
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ListToolsResult, TextContent
 
 from . import __version__, identity
+from .approvals import ApprovalQueue, Webhook
 from .audit import AuditLog
 from .broker import Broker
 from .catalog import Catalog
 from .config import Settings
 from .policy import PolicyStore
+from .store import open_store
 
 DECISION_META_KEY = "sentinel/decision"
 REASON_META_KEY = "sentinel/reason"
@@ -197,6 +202,10 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         text = "\n".join(c.text for c in result.content if isinstance(c, TextContent))
         return text, bool(result.is_error)
 
+    queue = None
+    if settings.approvers_file and not settings.approver_url:
+        alert = Webhook(settings.alert_webhook, f"{settings.public_url}/dashboard") if settings.alert_webhook else None
+        queue = ApprovalQueue(settings.approval_wait, settings.approval_keep, alert)
     broker = Broker(
         catalog,
         policy,
@@ -205,6 +214,8 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         settings.approver_url,
         approver_timeout=settings.approver_timeout,
         decide_budget=settings.decide_budget,
+        approvals=queue,
+        store=open_store(settings.home) if settings.home else None,
     )
     holder["broker"] = broker
     for fields in holder.pop("pending", []):
@@ -264,6 +275,8 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         try:
             if router is not None:
                 tools = ListToolsResult(tools=await fresh_router_tools())
+                for name in broker.check_tools(tools.tools):  # against the pins of the previous run
+                    print(f"dwarpal: tool {name} changed while the broker was off; it is blocked", flush=True)
                 for name, why in router.failed.items():
                     print(f"dwarpal: {name}: not available yet ({why}); still retrying", flush=True)
             else:
@@ -289,7 +302,9 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
         await recheck_tools()
         # agents only ever see the pinned definitions, and never a tool whose definition has changed
         delegators, _ = broker.delegation_chain(ident.agent, ctx.request.headers.get(DELEGATION_HEADER, ""))
-        visible = broker.visible_tools(ident.agent, delegators) - set(broker.tool_drift)
+        visible = broker.visible_tools(ident.agent, delegators)
+        if not broker.watching():
+            visible -= set(broker.tool_drift)
         defs = broker.tool_defs or {t.name: t for t in all_tools.tools}  # pinned, or re-approved
         return ListToolsResult(tools=[t for name, t in defs.items() if name in visible])
 
@@ -311,7 +326,46 @@ def build(settings: Settings | None = None) -> tuple[Server, Broker, Settings]:
     return server, broker, settings
 
 
+def make_app(server: Server, settings: Settings, routes: list):
+    """The web app. On a loopback address only known Host headers are accepted (DNS rebinding protection), so a
+    reverse proxy's public name has to be one of them."""
+    public = urlsplit(settings.public_url)
+    security = None
+    if settings.host in ("127.0.0.1", "localhost", "::1"):
+        local = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+        security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[*local, public.netloc],
+            allowed_origins=[*(f"http://{h}" for h in local), f"{public.scheme}://{public.netloc}"],
+        )
+    return server.streamable_http_app(host=settings.host, custom_starlette_routes=routes, transport_security=security)
+
+
+def lock_home(home: str):
+    """Two brokers writing one audit chain would break it: the second refuses to start. Hold the returned file."""
+    try:
+        import fcntl
+    except ImportError:  # Windows has no flock
+        return None
+    handle = open(Path(home) / ".lock", "w")  # noqa: SIM115
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise RuntimeError(f"another dwarpal is already running from {home}") from None
+    return handle
+
+
 async def serve(settings: Settings | None = None) -> None:
+    lock = lock_home(settings.home) if settings is not None and settings.home else None
+    try:
+        await _serve(settings)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+async def _serve(settings: Settings | None) -> None:
     server, broker, settings = build(settings)
     routes = []
     if settings.dashboard:
@@ -322,12 +376,14 @@ async def serve(settings: Settings | None = None) -> None:
         from .metrics import routes as metrics_routes
 
         routes = routes + metrics_routes(broker)
-    app = server.streamable_http_app(host=settings.host, custom_starlette_routes=routes)
+    app = make_app(server, settings, routes)
     print(
         f"dwarpal {__version__}: MCP on http://{settings.host}:{settings.port}/mcp -> {settings.servers_file or settings.upstream_url}; "
         f"audit {settings.audit_log}; policy {broker.policy.version}",
         flush=True,
     )
+    if broker.watching():
+        print("dwarpal: WATCH MODE: calls are recorded but nothing is blocked (policy.yaml: mode)", flush=True)
     if settings.dashboard:
         print(f"dwarpal: SOC dashboard on http://{settings.host}:{settings.port}/dashboard", flush=True)
     if settings.metrics:

@@ -277,14 +277,17 @@ task lost.
 
 ## Use it with your own MCP servers
 
-> **Product branch, early development.** The hackathon submission is frozen on the
+> **Product branch, pilot stage: no outside security audit yet.** The hackathon submission is frozen on the
 > [`hackathon`](https://github.com/s2kumar2007/ZC/tree/hackathon) branch; the results above were measured there, not on
 > this branch.
 
 ```bash
-dwarpal init my-dwarpal --from mcp.json     # connects, lists every tool, writes a starter policy
-dwarpal serve --home my-dwarpal
+uv tool install git+https://github.com/s2kumar2007/ZC@product
+dwarpal init my-dwarpal --from mcp.json --watch   # connects, lists every tool, writes a starter policy
+dwarpal serve --home my-dwarpal                   # sign in to the dashboard to approve calls
 ```
+
+Watch first without blocking anything, let `dwarpal suggest` propose a policy, then switch to `mode: enforce`.
 
 Setup guide and current limits: [docs/quickstart.md](docs/quickstart.md). What comes next: [ROADMAP.md](ROADMAP.md).
 
