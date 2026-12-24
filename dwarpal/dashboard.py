@@ -462,7 +462,7 @@ body.d-open #scrim{opacity:1;visibility:visible}
 #toast.on{opacity:1;transform:translate(-50%,0)}
 
 @media (max-width:1240px){.r-kpi{grid-template-columns:repeat(3,minmax(0,1fr))}.r-2,.r-main{grid-template-columns:1fr}}
-@media (max-width:680px){.nav-in{height:auto;min-height:64px;flex-wrap:wrap;padding:10px 16px;gap:8px}.nav-in .btn{white-space:nowrap}main{padding:20px 16px 48px}.r-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}.product,.divider,#chainpill,#pverpill{display:none}
+@media (max-width:680px){.nav-in{height:auto;min-height:64px;flex-wrap:wrap;padding:10px 16px;gap:8px}.nav-in .btn{white-space:nowrap}main{padding:20px 16px 48px}.r-main .card-h{flex-wrap:wrap}.card-h>div:has(.tabs){max-width:100%;min-width:0}.tabs{max-width:100%;overflow-x:auto}.r-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}.product,.divider,#chainpill,#pverpill{display:none}
   .ev{grid-template-columns:86px minmax(0,1fr)}.risk,.time{display:none}.search{display:none}}
 @media (prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}.reveal{opacity:1;transform:none}#intro{display:none}}
 </style>
